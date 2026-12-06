@@ -1,8 +1,10 @@
 #pragma once
-#include "../../common/config.h"
 #include <mutex>
-#include "fd_context.h"
+
+#include "../../common/config.h"
 #include "../../common/spinlock.h"
+#include "fd_context.h"
+
 
 namespace co {
 
@@ -14,9 +16,8 @@ struct NonBlockingGuard {
     bool isNonBlocking_;
 };
 
-class HookHelper
-{
-public:
+class HookHelper {
+  public:
     static const int kStaticFdSize = 128;
     static const int kBucketShift = 10;
     static const int kBucketCount = (1 << kBucketShift) - 1;
@@ -31,10 +32,10 @@ public:
 
     FdContextPtr GetFdContext(int fd);
 
-public:
+  public:
     // 有些socket的close行为hook不到, 创建时如果有旧的context直接close掉即可.
     void OnCreate(int fd, eFdType fdType, bool isNonBlocking = false,
-            SocketAttribute sockAttr = SocketAttribute());
+                  SocketAttribute sockAttr = SocketAttribute());
 
     // 在syscall之前调用
     void OnClose(int fd);
@@ -42,15 +43,17 @@ public:
     // 在syscall之后调用
     void OnDup(int from, int to);
 
-private:
+  private:
     FdSlotPtr GetSlot(int fd);
 
     void Insert(int fd, FdContextPtr ctx);
 
-private:
+    FdSlotPtr& GetOrCreateSlot(int fd);
+
+  private:
     typedef std::unordered_map<int, FdSlotPtr> Slots;
-    Slots buckets_[kBucketCount+1];
-    std::mutex bucketMtx_[kBucketCount+1];
+    Slots buckets_[kBucketCount + 1];
+    std::mutex bucketMtx_[kBucketCount + 1];
 };
 
-} // namespace co
+}  // namespace co

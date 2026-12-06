@@ -5,47 +5,43 @@
 namespace co {
 
 class Reactor;
-class ReactorElement
-{
-public:
+class ReactorElement {
+  public:
     struct Entry {
         Processer::SuspendEntry suspendEntry_;
         std::shared_ptr<short int> revents_;
         int idx_;
 
-        Entry() {}
-        Entry(Processer::SuspendEntry const& suspendEntry,
-                std::shared_ptr<short int> const& revents,
-                int idx)
-            : suspendEntry_(suspendEntry), revents_(revents), idx_(idx)
-        {}
+        inline Entry() {}
+        inline Entry(Processer::SuspendEntry const& suspendEntry,
+                     std::shared_ptr<short int> const& revents, int idx)
+            : suspendEntry_(suspendEntry), revents_(revents), idx_(idx) {}
 
-        friend bool operator==(Entry const& lhs, Entry const& rhs) {
-            return lhs.idx_ == rhs.idx_ &&
-                lhs.revents_ == rhs.revents_ &&
-                lhs.suspendEntry_ == rhs.suspendEntry_;
+        inline friend bool operator==(Entry const& lhs, Entry const& rhs) {
+            return lhs.idx_ == rhs.idx_ && lhs.revents_ == rhs.revents_ &&
+                   lhs.suspendEntry_ == rhs.suspendEntry_;
         }
     };
     typedef std::vector<Entry> EntryList;
 
     explicit ReactorElement(int fd);
 
-    bool Add(Reactor * reactor, short int pollEvent, Entry const& entry);
+    bool Add(Reactor* reactor, short int pollEvent, Entry const& entry);
 
-    void Trigger(Reactor * reactor, short int pollEvent);
+    void Trigger(Reactor* reactor, short int pollEvent);
 
-protected:
+  protected:
     void OnClose();
 
-    EntryList & SelectList(short int pollEvent);
+    EntryList& SelectList(short int pollEvent);
 
-    void TriggerListWithoutLock(short int revent, EntryList & entryList);
+    static void TriggerListWithoutLock(short int revent, EntryList& entryList);
 
-    void Rollback(EntryList & entryList, Entry const& entry);
+    static void Rollback(EntryList& entryList, Entry const& entry);
 
-    void CheckExpire(EntryList & entryList);
+    static void CheckExpire(EntryList& entryList);
 
-private:
+  private:
     std::mutex mtx_;
 
     int fd_;
@@ -57,4 +53,4 @@ private:
     EntryList err_;
 };
 
-} // namespace co
+}  // namespace co

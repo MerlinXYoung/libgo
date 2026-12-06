@@ -1,17 +1,18 @@
 #pragma once
 #include <time.h>
+
 #include <chrono>
-#include <thread>
 #include <limits>
+#include <thread>
+
 #include "spinlock.h"
 
-namespace co
-{
+
+namespace co {
 
 #if defined(LIBGO_SYS_Unix) && __x86_64__ == 1
-class FastSteadyClock
-{
-public:
+class FastSteadyClock {
+  public:
     typedef std::chrono::steady_clock base_clock_t;
 
     typedef base_clock_t::duration duration;
@@ -36,7 +37,7 @@ public:
         std::unique_lock<LFLock> lock(self().threadInit_, std::defer_lock);
         if (!lock.try_lock()) return;
 
-        for (;;std::this_thread::sleep_for(std::chrono::milliseconds(20))) {
+        for (;; std::this_thread::sleep_for(std::chrono::milliseconds(20))) {
             auto &checkPoint = self().checkPoint_[!self().switchIdx_];
             checkPoint.tp_ = base_clock_t::now();
             checkPoint.tsc_ = rdtsc();
@@ -51,12 +52,12 @@ public:
                 self().cycle_ = cycle;
                 self().fast_ = true;
             }
-            
+
             self().switchIdx_ = !self().switchIdx_;
         }
     }
 
-private:
+  private:
     struct Data {
         struct CheckPoint {
             time_point tp_;
@@ -69,25 +70,21 @@ private:
         CheckPoint checkPoint_[2];
         volatile int switchIdx_ = 0;
     };
-    static Data& self() {
+    static Data &self() {
         static Data obj;
         return obj;
     }
     inline static uint64_t rdtsc() {
         uint32_t high, low;
-        __asm__ __volatile__(
-                "rdtsc" : "=a" (low), "=d" (high)
-                );
+        __asm__ __volatile__("rdtsc" : "=a"(low), "=d"(high));
         return ((uint64_t)high << 32) | low;
     }
 };
 #else
-class FastSteadyClock
-	: public std::chrono::steady_clock
-{
-public:
-	static void ThreadRun() {}
+class FastSteadyClock : public std::chrono::steady_clock {
+  public:
+    static void ThreadRun() {}
 };
 #endif
 
-} // namespace co
+}  // namespace co

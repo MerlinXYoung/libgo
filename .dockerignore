@@ -1,0 +1,3 @@
+# The Dockerfile does not COPY project files; keep the build context minimal.
+*
+!Dockerfile

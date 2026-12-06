@@ -18,10 +18,10 @@ struct SocketAttribute {
     int type_ = -1;
     int protocol_ = -1;
 
-    SocketAttribute() {}
-    SocketAttribute(int domain, int type, int protocol)
+    inline SocketAttribute() {}
+    inline SocketAttribute(int domain, int type, int protocol)
         : domain_(domain), type_(type), protocol_(protocol) {}
-    bool Initialized() const noexcept { return domain_ != -1; }
+    inline bool Initialized() const noexcept { return domain_ != -1; }
 };
 
 template <typename R, typename F, typename... Args>

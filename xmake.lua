@@ -1,220 +1,201 @@
--- libgo xmake configuration
--- A stackful coroutine library for collaborative scheduling written in C++ 11
-
--- Project metadata (root scope)
 set_project("libgo")
 set_version("3.2.4")
-set_license("MIT")
-set_description("A stackful coroutine library for collaborative scheduling")
 
--- Platform and architecture restrictions (root scope)
-set_allowedplats("linux", "macosx", "windows")
-set_allowedarchs("x86", "x86_64", "arm64")
+set_config("builddir", "build/xmake")
 
--- Set C++ standard
-set_languages("c++11")
+add_rules("mode.debug", "mode.release")
+set_languages("cxx11")
 
--- Add project rules
-add_rules("mode.debug", "mode.release", "mode.releasedbg", "mode.profile")
-
--- Project configuration
-set_config("build_dynamic", false)
-set_config("enable_debugger", false)
-set_config("disable_hook", false)
-set_config("include_static_hook", true)
-
--- Define options
-option("build_dynamic")
-    set_default(false)
-    set_description("Build dynamic library")
-    set_category("Build Options")
-
-option("enable_debugger")
-    set_default(false)
-    set_description("Enable debugger support")
-    set_category("Features")
-
-option("disable_hook")
-    set_default(false)
-    set_description("Disable hook for network IO")
-    set_category("Features")
-
-option("include_static_hook")
-    set_default(true)
-    set_description("Include static_hook in main library")
-    set_category("Features")
-
--- Main target
-target("libgo")
-    set_kind("static")
-    add_headerfiles("libgo/**.h")
-    add_includedirs(".")
-
-    -- Platform-specific configurations
-    if is_plat("linux", "macosx") then
-        -- Common flags for Unix-like systems
-        add_cxxflags("-fPIC", "-fno-strict-aliasing", "-Wall", "-Wno-nonnull-compare")
-        add_defines("__const__=__unused__")
-        
-        -- Release optimization (match CMake exactly)
-        if is_mode("release") then
-            add_cxxflags("-g", "-O3", "-DNDEBUG")
-        end
-        
-        -- Debug symbols
-        if is_mode("debug") then
-            add_cxxflags("-g")
-        end
-        
-        -- Profile flags
-        if is_mode("profile") then
-            add_cxxflags("-pg", "-g")
-        end
-        
-        -- Add assembly source files (placeholder for actual selection logic)
-        -- Note: In a real implementation, you'd need to replicate the shell script logic
-        add_files("libgo/context/*.S")
-        
-        -- Hook implementation
-        if not get_config("disable_hook") then
-            -- Add main netio files (excluding static_hook)
-            add_files("libgo/netio/unix/hook.cpp")
-            add_files("libgo/netio/unix/hook_helper.cpp")
-            add_files("libgo/netio/unix/epoll_reactor.cpp")
-            add_files("libgo/netio/unix/kqueue_reactor.cpp")
-            add_files("libgo/netio/unix/reactor.cpp")
-            add_files("libgo/netio/unix/reactor_element.cpp")
-            add_files("libgo/netio/unix/fd_context.cpp")
-            add_files("libgo/netio/unix/errno_hook.cpp")
-            
-            -- Conditionally include static_hook in main library
-            if get_config("include_static_hook") then
-                add_files("libgo/netio/unix/static_hook/static_hook.cpp")
-            end
-        else
-            add_files("libgo/netio/disable_hook/**.cpp")
-        end
-        
-        -- Link libraries
-        add_syslinks("pthread", "dl")
-        
-    elseif is_plat("windows") then
-        -- Windows specific configurations
-        add_defines("_CRT_SECURE_NO_WARNINGS")
-        add_cxxflags("/MT")
-        if is_mode("debug") then
-            add_cxxflags("/MTd")
-        end
-        
-        -- Windows hook implementation
-        if not get_config("disable_hook") then
-            add_includedirs("libgo/netio/windows")
-            add_files("libgo/netio/windows/**.cpp")
-            add_files("libgo/context/fiber/**.cpp")
-        else
-            add_files("libgo/netio/disable_hook/**.cpp")
-        end
-        
-        -- Suppress specific warnings
-        add_cxxflags("/wd4819", "/wd4267")
-    end
-
-    -- Common source files for all platforms
-    add_files("libgo/common/*.cpp")
-    add_files("libgo/cls/*.cpp")
-    add_files("libgo/context/*.cpp") -- Exclude .S files already added separately
-    add_files("libgo/debug/*.cpp")
-    add_files("libgo/defer/*.cpp")
-    add_files("libgo/pool/*.cpp")
-    add_files("libgo/routine_sync_libgo/*.cpp")
-    add_files("libgo/scheduler/*.cpp")
-    add_files("libgo/task/*.cpp")
-    add_files("libgo/timer/*.cpp")
-
-    -- Generate config header
-    add_configfiles("libgo/common/cmake_config.h.in", {pattern = "@(.-)@"})
-
-    -- Conditionally add debugger support
-    if get_config("enable_debugger") then
-        add_defines("ENABLE_DEBUGGER=1")
-    else
-        add_defines("ENABLE_DEBUGGER=0")
-    end
-
-    -- Conditionally add hook support
-    if get_config("disable_hook") then
-        add_defines("ENABLE_HOOK=0")
-    else
-        add_defines("ENABLE_HOOK=1")
-    end
-
-    -- Always enable routine_sync
-    add_defines("USE_ROUTINE_SYNC=1")
-
--- Dynamic library target (optional)
-if get_config("build_dynamic") then
-    target("libgo_dynamic")
-        set_kind("shared")
-        add_deps("libgo")
-        add_headerfiles("libgo/**.h")
-        add_includedirs(".")
-        
-        if is_plat("linux", "macosx") then
-            add_syslinks("pthread", "dl")
-        end
+add_cxflags("-fPIC", "-fno-strict-aliasing", "-Wall", "-D__const__=__unused__", "-g")
+if is_plat("linux") then
+    add_cxflags("-Wno-nonnull-compare")
+end
+if is_mode("release") then
+    add_cxflags("-O3", "-DNDEBUG")
 end
 
--- Static hook target (Unix only)
+option("debugger")
+    set_default(false)
+    set_description("Enable debugger support")
+option_end()
+
+option("hook")
+    set_default(true)
+    set_description("Enable system call hooks (use --hook=n to disable)")
+option_end()
+
+option("small_test")
+    set_default(false)
+    set_description("Enable small-memory test mode")
+option_end()
+
+target("libgo_config")
+    set_kind("headeronly")
+    set_configvar("ENABLE_DEBUGGER", has_config("debugger") and 1 or 0)
+    set_configvar("ENABLE_HOOK", has_config("hook") and 1 or 0)
+    set_configdir("$(projectdir)/libgo/common")
+    add_configfiles("libgo/common/cmake_config.h.in")
+
+target("libgo_static")
+    set_kind("static")
+    set_basename("libgo")
+    add_includedirs("$(projectdir)")
+    add_deps("libgo_config")
+
+    add_files("libgo/common/*.cpp")
+    add_files("libgo/context/*.cpp")
+    add_files("libgo/task/*.cpp")
+    add_files("libgo/scheduler/*.cpp")
+    add_files("libgo/routine_sync_libgo/*.cpp")
+    add_files("libgo/timer/*.cpp")
+    add_files("libgo/cls/*.cpp")
+    add_files("libgo/defer/*.cpp")
+    add_files("libgo/pool/*.cpp")
+    add_files("libgo/debug/*.cpp")
+
+    if has_config("hook") then
+        add_files("libgo/netio/unix/*.cpp")
+    else
+        add_files("libgo/netio/disable_hook/*.cpp")
+    end
+
+    on_load(function(target)
+        local function asm_suffix()
+            local suffix = nil
+
+            if target:is_plat("linux") then
+                if target:is_arch("x86_64") then
+                    suffix = "x86_64_sysv_elf_gas"
+                elseif target:is_arch("i386") then
+                    suffix = "i386_sysv_elf_gas"
+                elseif target:is_arch("arm64") then
+                    suffix = "arm64_aapcs_elf_gas"
+                elseif target:is_arch("arm") then
+                    suffix = "arm_aapcs_elf_gas"
+                end
+            elseif target:is_plat("macosx") then
+                if target:is_arch("x86_64") then
+                    suffix = "x86_64_sysv_macho_gas"
+                elseif target:is_arch("i386") then
+                    suffix = "i386_sysv_macho_gas"
+                elseif target:is_arch("arm64") then
+                    suffix = "arm64_aapcs_macho_gas"
+                end
+            end
+
+            if not suffix then
+                raise("unsupported platform/architecture for libgo fcontext asm: %s/%s", tostring(target:plat()), tostring(target:arch()))
+            end
+            return suffix
+        end
+
+        local function write_if_changed(file, content)
+            local old = os.isfile(file) and io.readfile(file) or nil
+            if old ~= content then
+                io.writefile(file, content)
+            end
+        end
+
+        local suffix = asm_suffix()
+        local asmdir = path.join(os.projectdir(), "build", "xmake", "asm")
+        os.mkdir(asmdir)
+
+        local specs = {
+            {kind = "jump", src = "jump_" .. suffix .. ".S", symbol = "libgo_jump_fcontext"},
+            {kind = "make", src = "make_" .. suffix .. ".S", symbol = "libgo_make_fcontext"}
+        }
+
+        local generated = {}
+        for _, spec in ipairs(specs) do
+            local src = path.join(os.projectdir(), "third_party", "boost.context", "libs", "context", "src", "asm", spec.src)
+            if not os.isfile(src) then
+                raise("fcontext asm source not found: %s", src)
+            end
+
+            local content = io.readfile(src)
+            content = (content:gsub(spec.kind .. "_fcontext", spec.symbol))
+            if not content:find(spec.symbol, 1, true) then
+                raise("failed to rename fcontext symbol %s in %s", spec.symbol, src)
+            end
+
+            local dst = path.join(asmdir, spec.src)
+            write_if_changed(dst, content)
+            table.insert(generated, dst)
+        end
+
+        target:add("files", generated[1], generated[2])
+    end)
+
 if is_plat("linux", "macosx") then
     target("static_hook")
         set_kind("static")
+        set_basename("static_hook")
+        add_includedirs("$(projectdir)")
+        add_deps("libgo_config")
         add_files("libgo/netio/unix/static_hook/static_hook.cpp")
-        add_defines("ENABLE_HOOK=0")
-        -- Override include path to avoid main config conflicts
-        add_includedirs("libgo/common")
-        
-        -- Add description about usage
-        on_load(function (target)
-            if get_config("include_static_hook") then
-                cprint("${green}Note: static_hook is already included in main library.")
-                cprint("${green}Use this target only if you need standalone static_hook library.")
-            else
-                cprint("${yellow}Note: static_hook is NOT included in main library.")
-                cprint("${yellow}Link with libstatic_hook.a if you need static_hook functionality.")
-            end
-        end)
 end
 
--- Installation settings
-on_install(function (target)
-    -- Install headers
-    os.cp("libgo", target:installdir().."/include/libgo")
-    
-    -- Install libraries
-    if target:is_plat("linux", "macosx") then
-        os.cp("build/liblibgo.a", target:installdir().."/lib/")
-        if get_config("build_dynamic") then
-            os.cp("build/liblibgo.so", target:installdir().."/lib/")
+target("gtest")
+    set_kind("static")
+    set_default(false)
+    add_includedirs("$(projectdir)/third_party/gtest", "$(projectdir)/third_party/gtest/include")
+    add_files("third_party/gtest/src/gtest-all.cc")
+
+target("gtest_main")
+    set_kind("static")
+    set_default(false)
+    add_includedirs("$(projectdir)/third_party/gtest", "$(projectdir)/third_party/gtest/include")
+    add_files("third_party/gtest/src/gtest_main.cc")
+    add_deps("gtest")
+
+local function add_test_target(source)
+    local basename = source:match("([^/\\]+)%.cpp$")
+    local name = source:gsub("^.*test/gtest_unit/", "")
+    name = name:gsub("[\\/]", "_")
+    name = name:gsub("%.cpp$", "")
+    name = "test_" .. name
+
+    target(name)
+        set_kind("binary")
+        set_basename(basename .. ".t")
+        set_default(false)
+        set_group("tests")
+        add_includedirs("$(projectdir)", "$(projectdir)/libgo", "$(projectdir)/third_party/gtest/include", "$(projectdir)/third_party/gtest")
+        add_files(source)
+        add_deps("libgo_static", "gtest_main", "gtest")
+
+        if has_config("small_test") then
+            add_defines("SMALL_TEST")
         end
-        os.cp("build/libstatic_hook.a", target:installdir().."/lib/")
+
+        local boost_includedir = os.getenv("LIBGO_BOOST_INCLUDEDIR")
+        if boost_includedir then
+            add_includedirs(boost_includedir)
+        end
+        local boost_linkdir = os.getenv("LIBGO_BOOST_LINKDIR")
+        if boost_linkdir then
+            add_linkdirs(boost_linkdir)
+        end
+
+        if is_plat("linux") then
+            add_links("boost_thread", "boost_system", "boost_date_time", "boost_chrono", "boost_regex", "boost_atomic", "pthread", "dl")
+        else
+            if os.isdir("/opt/homebrew/lib") then
+                add_linkdirs("/opt/homebrew/lib")
+            end
+            if os.isdir("/usr/local/lib") then
+                add_linkdirs("/usr/local/lib")
+            end
+            add_links("boost_thread", "boost_system", "boost_date_time", "boost_chrono", "boost_regex", "boost_atomic", "pthread")
+        end
+end
+
+for _, source in ipairs(os.files("test/gtest_unit/*.cpp")) do
+    add_test_target(source)
+end
+
+for _, source in ipairs(os.files("test/gtest_unit/hook/*.cpp")) do
+    if not (is_plat("macosx") and source:find("hook/dns%.cpp$")) then
+        add_test_target(source)
     end
-end)
-
--- Custom targets for build type switching
-task("debug")
-    on_run(function ()
-        set_mode("debug")
-        cprint("${bright}Switched to debug mode")
-    end)
-
-task("release")
-    on_run(function ()
-        set_mode("release")
-        cprint("${bright}Switched to release mode")
-    end)
-
-task("profile")
-    on_run(function ()
-        set_mode("profile")
-        cprint("${bright}Switched to profile mode")
-    end)
+end

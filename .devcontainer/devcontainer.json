@@ -1,0 +1,36 @@
+{
+  "name": "libgo C++ Dev",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": "..",
+    "args": {
+      "USER_ID": "1000",
+      "GROUP_ID": "1000"
+    }
+  },
+  "remoteUser": "root",
+  "containerUser": "root",
+  "updateRemoteUserUID": false,
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "workspaceFolder": "/workspace",
+  "containerEnv": {
+    "HOME": "/root",
+    "CMAKE_BUILD_TYPE": "Debug"
+  },
+  "runArgs": [
+    "--cap-add=SYS_PTRACE"
+  ],
+  "init": true,
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.cmake-tools"
+      ],
+      "settings": {
+        "cmake.buildDirectory": "${workspaceFolder}/build",
+        "cmake.configureOnOpen": false
+      }
+    }
+  }
+}
