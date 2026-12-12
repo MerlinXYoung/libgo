@@ -17,6 +17,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #if defined(LIBGO_SYS_Linux)
 #include <sys/epoll.h>
 #elif defined(LIBGO_SYS_FreeBSD)
@@ -41,30 +42,63 @@ bool setTcpConnectTimeout(int fd, int milliseconds) {
 }
 
 #if defined(LIBGO_SYS_Linux)
+// defined below (needs the reactor/poll plumbing); forward-declared here so
+// libgo_epoll_wait can yield through it.
+inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
+                      bool nonblocking_check);
+
+// Coroutine-friendly epoll_wait.
+//
+// M-15 (fixed): the previous implementation first did a non-blocking
+// epoll_wait(timeout=0) and, when nothing was ready, polled the epoll fd and
+// then returned `epoll_wait_f(..., 0)` unconditionally -- the caller's
+// `timeout` was silently dropped (a 1000ms request returned 0 in 0ms, i.e. a
+// busy-returning API).  It also registered POLLOUT on the epoll fd, which is
+// meaningless for an epoll descriptor.
+//
+// Contract now:
+//   * not in a coroutine, timeout == 0, or the epoll fd carries no FdContext
+//     (libgo only tracks fds created through hooked constructors): perform the
+//     real blocking epoll_wait() and pass `timeout` through, so the call
+//     honours the timeout instead of spinning.
+//   * in a coroutine AND the epoll fd is tracked by libgo (it owns an
+//     FdContext, e.g. an epoll fd created through a hooked epoll_create): wait
+//     for POLLIN on the epoll fd through the reactor (yielding instead of
+//     blocking the scheduler thread) and re-check epoll_wait(0).  The timeout
+//     is passed to libgo_poll, so it is honoured here as well.
 int libgo_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
                      int timeout) {
+  if (!epoll_wait_f) initHook();
+
   Task *tk = Processer::GetCurrentTask();
-  DebugPrint(dbg_hook, "task(%s) call libgo_epoll_wait. %s coroutine.",
-             tk->DebugInfo(), Processer::IsCoroutine() ? "In" : "Not in");
-
-  if (!tk)
-    return epoll_wait_f(epfd, events, maxevents, timeout);
-
-  int res = epoll_wait_f(epfd, events, maxevents, 0);
-  if (res == -1) {
-    return -1;
-  } else if (res > 0) {
-    return res;
+  if (tk) {
+    DebugPrint(dbg_hook, "task(%s) call libgo_epoll_wait. %s coroutine.",
+               tk->DebugInfo(), Processer::IsCoroutine() ? "In" : "Not in");
   }
 
-  // res == 0, wait by poll.
+  if (!tk || timeout == 0)
+    return epoll_wait_f(epfd, events, maxevents, timeout);
+
+  // Fast path: events already queued, or the epoll fd itself is invalid.
+  int res = epoll_wait_f(epfd, events, maxevents, 0);
+  if (res != 0) return res;
+
+  FdContextPtr ctx = HookHelper::getInstance().GetFdContext(epfd);
+  if (!ctx) {
+    // libgo cannot yield on a descriptor it does not track (the reactor only
+    // accepts fds that own an FdContext), so fall back to the real blocking
+    // syscall with the caller's timeout.  NOTE: this blocks the current
+    // scheduler thread for up to `timeout` ms; documented limitation.
+    return epoll_wait_f(epfd, events, maxevents, timeout);
+  }
+
   struct pollfd pfd;
   pfd.fd = epfd;
-  pfd.events = POLLIN | POLLOUT;
+  pfd.events = POLLIN;  // POLLOUT is meaningless on an epoll fd
   pfd.revents = 0;
-  res = poll(&pfd, 1, timeout);
-  if (res == -1)
-    return -1;
+  int triggers = libgo_poll(&pfd, 1, timeout, false);
+  if (triggers < 0) return -1;
+  if (triggers == 0) return 0;  // timed out, exactly like epoll_wait
 
   return epoll_wait_f(epfd, events, maxevents, 0);
 }
@@ -86,6 +120,12 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
   if (timeout == 0)
     return poll_f(fds, nfds, timeout);
 
+  // M-14: POSIX requires poll() *not* to modify errno when it succeeds.  The
+  // coroutine path below runs scheduler/reactor code (Suspend, Wakeup,
+  // epoll_ctl, ...) which may clobber errno, so remember the caller's value
+  // and restore it on every successful return instead of forcing errno = 0.
+  int callerErrno = errno;
+
   // --------------------------------
   // 全部是负数fd时, 等价于sleep
   nfds_t negative_fd_n = 0;
@@ -99,6 +139,7 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
       Processer::Suspend(std::chrono::milliseconds(timeout));
       Processer::StaticCoYield();
     }
+    errno = callerErrno;  // M-14: poll() succeeded, keep the caller's errno
     return 0;
   }
   // --------------------------------
@@ -106,10 +147,12 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
   if (nonblocking_check) {
     // 执行一次非阻塞的poll, 检测异常或无效fd.
     int res = poll_f(fds, nfds, 0);
-    if (res != 0) {
+    if (res > 0) {
       DebugPrint(dbg_hook, "poll returns %d immediately.", res);
+      errno = callerErrno;  // M-14: poll() succeeded, keep the caller's errno
       return res;
     }
+    if (res < 0) return res;
   }
 
   short int *arrRevents = new short int[nfds];
@@ -143,12 +186,23 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
 
   if (!added) {
     // 全部fd都无法加入epoll
-    for (nfds_t i = 0; i < nfds; ++i)
+    //
+    // M-14 (fixed): POSIX says an invalid descriptor is *counted* in the
+    // return value and gets POLLNVAL in revents, while descriptors with a
+    // negative fd are ignored (revents = 0).  The old code returned `nfds`
+    // (so a mixed batch of invalid + negative fds over-counted) and forced
+    // errno = 0.  Count the fds that actually have revents and leave errno
+    // untouched on success.
+    int n = 0;
+    for (nfds_t i = 0; i < nfds; ++i) {
       fds[i].revents = arrRevents[i];
-    errno = 0;
+      if (fds[i].revents)
+        ++n;
+    }
     Processer::Wakeup(entry);
     Processer::StaticCoYield();
-    return nfds;
+    errno = callerErrno;
+    return n;
   }
 
   Processer::StaticCoYield();
@@ -159,7 +213,7 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
     if (fds[i].revents)
       ++n;
   }
-  errno = 0;
+  errno = callerErrno;  // M-14: poll() succeeded, keep the caller's errno
   return n;
 }
 } // namespace co
@@ -363,9 +417,28 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
   struct pollfd pfd;
   pfd.fd = fd;
   pfd.events = POLLOUT;
+  pfd.revents = 0;
+
+eintr_connect:
   int triggers = libgo_poll(&pfd, 1, pollTimeout, false);
-  if (triggers <= 0 || pfd.revents != POLLOUT) {
+  if (triggers < 0) {
+    if (errno == EINTR) goto eintr_connect;
+    return -1;
+  }
+
+  // H-08 (fixed): the old check `triggers <= 0 || pfd.revents != POLLOUT`
+  // turned *every* failure into ETIMEDOUT.  A refused/host-unreachable
+  // loopback connect wakes poll with POLLERR|POLLHUP (and usually POLLOUT as
+  // well), so the branch fired before getsockopt(SO_ERROR) could report the
+  // real reason (ECONNREFUSED / EHOSTUNREACH / ...).  Only a poll timeout is a
+  // timeout; any readiness -- including POLLERR/POLLHUP -- must be resolved
+  // through SO_ERROR, which is the authoritative connect result.
+  if (triggers == 0) {
     errno = ETIMEDOUT;
+    return -1;
+  }
+  if (pfd.revents & POLLNVAL) {
+    errno = EBADF;
     return -1;
   }
 
@@ -867,6 +940,46 @@ int __close(int fd) {
   return close_f(fd);
 }
 
+#if defined(LIBGO_SYS_Linux) && defined(SYS_close_range)
+// M-13 (fixed): close_range(2) closes a whole range of descriptors in one
+// syscall without ever calling close()/__close(), so every tracked fd in the
+// range kept a stale FdContext (confirmed by REVIEW/net/repro_m13_close_variants:
+// "after close_range fd=3 FdContext=PRESENT").  Track it here and drop the
+// contexts of the closed range.
+//
+// glibc exposes close_range() as a thin syscall wrapper; the intercepted
+// symbol must therefore perform the syscall itself.  Defined only where the
+// kernel ABI exists (SYS_close_range), and only at link time in front of the
+// libc wrapper, so hook coverage can only grow.
+//
+// Limitations (unhookable close paths), documented on purpose:
+//   * syscall(SYS_close, fd) bypasses libc entirely -- no interposable symbol
+//     exists for a raw syscall instruction, so its FdContext stays until the
+//     descriptor number is reused (Insert() closes the stale one then).
+//   * execve()/exit() auto-closing descriptors, and fds closed by the kernel
+//     (e.g. dup2 replacement target) are equally out of reach.
+//   * close_range(..., CLOSE_RANGE_CLOEXEC) only marks fds, it does not close
+//     them -> contexts must be kept.
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+
+int close_range(unsigned int __fd, unsigned int __max_fd, int __flags) {
+  if (!close_f)
+    initHook();
+
+  Task *tk = Processer::GetCurrentTask();
+  DebugPrint(dbg_hook, "task(%s) hook close_range(first=%u, last=%u, flags=%d).",
+             tk->DebugInfo(), __fd, __max_fd, __flags);
+
+  int res = (int)syscall(SYS_close_range, __fd, __max_fd, (unsigned int)__flags);
+  if (res == 0 && !(__flags & CLOSE_RANGE_CLOEXEC)) {
+    HookHelper::getInstance().OnCloseRange(__fd, __max_fd);
+  }
+  return res;
+}
+#endif
+
 int fcntl(int __fd, int __cmd, ...) {
   if (!fcntl_f)
     initHook();
@@ -878,14 +991,21 @@ int fcntl(int __fd, int __cmd, ...) {
   // int
   case F_DUPFD:
   case F_DUPFD_CLOEXEC: {
-    // TODO: support FD_CLOEXEC
-    int fd = va_arg(va, int);
+    // TODO: FD_CLOEXEC is not tracked in FdContext (no such flag today).
+    int minfd = va_arg(va, int);
     va_end(va);
-    int newfd = fcntl_f(__fd, __cmd, fd);
+    int newfd = fcntl_f(__fd, __cmd, minfd);
     if (newfd < 0)
       return newfd;
 
-    HookHelper::getInstance().OnDup(fd, newfd);
+    // H-04 (fixed): `minfd` is only the lower bound the kernel picks the new
+    // descriptor from -- it is NOT the source descriptor.  OnDup(from, to)
+    // clones GetFdContext(from), so passing `minfd` gave the duplicate either
+    // no FdContext at all (an ordinary open(2) fd is not hooked) or, worse,
+    // the context of an unrelated descriptor.  read/write on the duplicate
+    // then took the `!ctx` fast path and issued a real blocking syscall,
+    // freezing the scheduler thread.  The source fd is `__fd`.
+    HookHelper::getInstance().OnDup(__fd, newfd);
     return newfd;
   }
 
@@ -1148,7 +1268,14 @@ ATTRIBUTE_WEAK extern int __epoll_wait_nocancel(int epfd,
 
 // 某些版本libc.a中没有__usleep.
 ATTRIBUTE_WEAK int __usleep(useconds_t usec) {
-  timespec req = {usec / 1000000, usec * 1000};
+  // M-14 (fixed): tv_nsec must stay in [0, 1e9).  The old form computed
+  // tv_nsec = usec * 1000, which overflows the timespec field for any sleep
+  // >= 1e6 us (1s) -> EINVAL from nanosleep (and a silent non-sleep in the
+  // static-link fallback path).  Normalise the whole seconds into tv_sec and
+  // keep only the sub-second remainder in tv_nsec.
+  timespec req;
+  req.tv_sec = (time_t)(usec / 1000000);
+  req.tv_nsec = (long)(usec % 1000000) * 1000;
   return __nanosleep(&req, nullptr);
 }
 #endif

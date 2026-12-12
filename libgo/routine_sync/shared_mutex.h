@@ -1,4 +1,6 @@
 #pragma once
+#include <cassert>
+
 #include "condition_variable.h"
 #include "rutex.h"
 
@@ -122,10 +124,14 @@ struct SharedMutex : public DebuggerId<SharedMutex> {
         uint64_t v = whole()->load(std::memory_order_relaxed);
         FastSharedMutexInternal *internal = (FastSharedMutexInternal *)&v;
 
-        if (internal->locked < 0) {
+        // 写优先: 与 lock_shared() 的快速路径判断保持一致.
+        // 仅判断 locked < 0 会让 try_lock_shared 在写者已排队(write_wait)时抢先取读锁,
+        // 持续到达的读者会把写者饿死. locked >= 0x7fffffff 是计数上溢保护, 同样与
+        // lock_shared() 保持一致.
+        if (internal->write_wait || internal->locked < 0 || internal->locked >= 0x7fffffff) {
             RS_DBG(dbg_mutex,
                    "shared_mutex=%ld(r=%ld w=%ld) | %s |"
-                   " internal {locked=%d,w=%d,r=%d} | is locked | fail",
+                   " internal {locked=%d,w=%d,r=%d} | is locked or write waiting | fail",
                    id(), readers_.id(), writers_.id(), __func__, (int)internal->locked,
                    (int)internal->write_wait, (int)internal->read_wait);
             return false;

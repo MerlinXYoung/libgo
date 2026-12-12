@@ -57,13 +57,18 @@ class LockFreeRingQueue {
         new (buffer_ + write) T(std::forward<U>(t));
 
         // 3.更新readable
+        // expected 必须是 readable_ 的当前值(readable), 而不是本槽下标 write:
+        // 传 write 会让 CAS 在 readable != write 时永远失败(并顺手把 write 覆盖掉).
         uint_t readable;
         do {
             readable = relaxed(readable_);
-        } while (!readable_.compare_exchange_weak(
-            write, mod(readable + 1), std::memory_order_acq_rel, std::memory_order_relaxed));
+        } while (!readable_.compare_exchange_weak(readable, mod(readable + 1),
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed));
 
-        // 4.检查写入时是否empty
+        // 4.检查写入时是否empty -> notify 表示"本次写入使队列由空变非空"
+        // 空队列判定: read_ == write, 而 writable_ 恒等于 read_ - 1 (见 Pop 第3步),
+        // 故等价于 mod(writable + 1) == write.
         result.notify = (write == mod(writable + 1));
         result.success = true;
         return result;

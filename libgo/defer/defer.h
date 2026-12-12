@@ -37,16 +37,22 @@ namespace co
             dismiss_ = other.dismiss_;
             other.dismiss_ = true;
             SetLastDefer(this);
+            return *this;
         }
 
-        ~__defer()
+        ~__defer() noexcept
         {
             if (GetLastDefer() == this) {
                 ClearLastDefer(this);
             }
 
-            if (!dismiss_)
-                on_exit_scope_();
+            // 析构函数里绝不能让异常逃逸(否则 std::terminate), 回调抛异常就吞掉.
+            if (!dismiss_) {
+                try {
+                    on_exit_scope_();
+                } catch (...) {
+                }
+            }
         }
 
         virtual bool dismiss() override

@@ -1,4 +1,10 @@
 #pragma once
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+
 #include "../common/config.h"
 #include "../common/spinlock.h"
 #include "../sync/channel.h"
@@ -8,6 +14,11 @@ namespace co {
 
 // 协程池
 // 可以无缝与异步代码结合, 处理异步框架中的阻塞事件
+//
+// 生命周期契约(修复 M-01 后):
+//   Stop() 显式停止协程池, 并回收内部资源; 可重复调用(幂等), 线程安全.
+//   Stop() 之后 Post() 变为空操作(任务被丢弃), 不会抛异常也不会崩溃.
+//   析构函数会调用 Stop(). 析构函数已改为 public, 因此可以 delete 池对象.
 class AsyncCoroutinePool
 {
 public:
@@ -20,6 +31,14 @@ public:
 
     // 启动协程池 
     void Start(int minThreadNumber, int maxThreadNumber = 0);
+
+    // 停止协程池: 关闭任务队列, 等待 worker 协程退出, 停止内部 scheduler
+    // 并 join Start() 起的调度线程. 幂等, 可重复调用.
+    // 注意: 不要在池内任务中调用 Stop() (会等待自身退出).
+    void Stop();
+
+    // 是否已停止
+    bool IsStopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
 
     void Post(Func const& func, Func const& callback);
 
@@ -62,9 +81,10 @@ public:
     // 线程安全接口
     bool AddCallbackPoint(CallbackPoint * point);
 
+    ~AsyncCoroutinePool();
+
 private:
     AsyncCoroutinePool(size_t maxCallbackPoints);
-    ~AsyncCoroutinePool() {}
 
     void Go();
 
@@ -84,6 +104,13 @@ private:
     std::atomic<size_t> robin_{0};
     CallbackPoint ** points_;
     LFLock started_;
+    std::thread startThread_;              // Start() 起的调度线程, Stop() 中 join
+    std::atomic<bool> stopped_{false};     // Stop() 已执行(Post 空操作)
+    std::atomic<size_t> activeWorkers_{0}; // 尚未退出 Go() 的 worker 协程数
+    std::mutex stopMtx_;                   // 保护 stopping_ / stopDone_
+    std::condition_variable stopCv_;
+    bool stopping_ = false;                // 有线程正在执行 Stop()
+    bool stopDone_ = false;                // Stop() 已完成(幂等标记)
 };
 
 } // namespace co

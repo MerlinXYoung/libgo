@@ -68,7 +68,9 @@ struct Mutex : public DebuggerId<Mutex> {
     template <class Rep, class Period>
     bool try_lock_for(const std::chrono::duration<Rep, Period> &timeout_duration) {
         auto abstime = RoutineSyncTimer::now() + timeout_duration;
-        return try_lock_until(&abstime);
+        // try_lock_until 的形参是 const time_point&, 这里必须传值(或传 right type 的对象),
+        // 传 &abstime 会让模板实例化失败.
+        return try_lock_until(abstime);
     }
 
   public:

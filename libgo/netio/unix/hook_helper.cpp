@@ -38,6 +38,31 @@ void HookHelper::OnClose(int fd) {
     if (ctx) ctx->OnClose();
 }
 
+void HookHelper::OnCloseRange(unsigned int first, unsigned int last) {
+    // M-13: close_range(2) closes a whole range in one syscall and therefore
+    // never goes through the hooked close()/__close(), leaving one stale
+    // FdContext per closed descriptor (memory growth in long-lived processes
+    // plus a context that can be observed on a later reuse of the fd number).
+    //
+    // Collect the tracked fds that fall inside [first, last] while holding the
+    // bucket locks, then clear them outside the locks: OnClose() wakes waiters
+    // (ReactorElement::OnClose -> Trigger -> Processer::Wakeup), which must not
+    // run under a bucket mutex.
+    std::vector<int> victims;
+    for (int i = 0; i <= kBucketCount; ++i) {
+        std::unique_lock<std::mutex> lock(bucketMtx_[i]);
+        Slots& bucket = buckets_[i];
+        for (Slots::iterator itr = bucket.begin(); itr != bucket.end(); ++itr) {
+            int fd = itr->first;
+            if (fd < 0) continue;
+            if ((unsigned int)fd < first || (unsigned int)fd > last) continue;
+            victims.push_back(fd);
+        }
+    }
+
+    for (size_t i = 0; i < victims.size(); ++i) OnClose(victims[i]);
+}
+
 void HookHelper::OnDup(int from, int to) {
     FdContextPtr ctx = GetFdContext(from);
     if (!ctx) return;

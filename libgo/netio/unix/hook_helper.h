@@ -40,6 +40,11 @@ class HookHelper {
     // 在syscall之前调用
     void OnClose(int fd);
 
+    // 关闭 [first, last] 区间内的所有fd, 在syscall之后调用.
+    // 用于 close_range(2): 逐个清理区间内有 FdContext 的 fd, 避免陈旧
+    // context 残留. 只遍历 hook 表(桶数量固定), 不随区间宽度线性增长.
+    void OnCloseRange(unsigned int first, unsigned int last);
+
     // 在syscall之后调用
     void OnDup(int from, int to);
 

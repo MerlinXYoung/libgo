@@ -123,24 +123,41 @@ unsigned long NativeThreadID() {
 #endif
 }
 
+// 按需分配缓冲区地格式化: 先用vsnprintf探测所需长度, 再分配恰好大小的缓冲区重排一次,
+// 彻底去掉固定长度缓冲区的假设(原实现用char[4096], 超长输入时Format越界读、P越界写)。
+static std::string VFormat(const char* fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    int need = vsnprintf(nullptr, 0, fmt, ap2);
+    va_end(ap2);
+    if (need < 0) return std::string();  // 格式化失败(非法格式串/编码错误)
+
+    // +1用于vsnprintf写入的结尾'\0', 该字节随后被resize裁掉, 不进入返回值。
+    std::string buf(static_cast<std::size_t>(need) + 1, '\0');
+    int len = vsnprintf(&buf[0], buf.size(), fmt, ap);
+    if (len < 0) return std::string();
+
+    // len理论上等于need; 若期间locale等状态变化导致更短, 以实际长度为准。
+    if (static_cast<std::size_t>(len) > buf.size() - 1) len = (int)(buf.size() - 1);
+    buf.resize(static_cast<std::size_t>(len));
+    return buf;
+}
+
 std::string Format(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    char buf[4096];
-    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+    std::string ret = VFormat(fmt, ap);
     va_end(ap);
-    return std::string(buf, len);
+    return ret;
 }
 
 std::string P(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    char buf[4096];
-    int len = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
-    buf[len] = '\n';
-    buf[len + 1] = '\0';
+    std::string ret = VFormat(fmt, ap);
     va_end(ap);
-    return std::string(buf, len + 1);
+    ret += '\n';
+    return ret;
 }
 std::string P() { return "\n"; }
 

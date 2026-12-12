@@ -45,23 +45,27 @@ void Task::Run()
 #endif
     };
 
-    if (CoroutineOptions::getInstance().exception_handle == eCoExHandle::immedaitely_throw) {
+    // 协程栈由fcontext的汇编代码切换, 汇编中没有CFI信息, 异常穿越协程栈是未定义行为
+    // (默认配置immedaitely_throw下直接调用fn_, 协程内未捕获的异常会立即std::terminate)。
+    // 因此这里无论exception_handle如何配置, 都必须在本协程内捕获所有异常,
+    // 记录到eptr_后正常切回调度器; 由Processer在任务结束之后(调度器栈上)重抛,
+    // 使异常以原类型传播到Scheduler::Start()的调用方。
+    try {
         call_fn();
-    } else {
-        try {
-            call_fn();
-        } catch (...) {
-            this->fn_ = TaskF();
+    } catch (...) {
+        this->fn_ = TaskF();
 
-            std::exception_ptr eptr = std::current_exception();
-            DebugPrint(dbg_exception, "task(%s) catched exception.", DebugInfo());
+        this->eptr_ = std::current_exception();
+        DebugPrint(dbg_exception, "task(%s) catched exception.", DebugInfo());
 
 #if ENABLE_DEBUGGER
-            if (Listener::GetTaskListener()) {
-                Listener::GetTaskListener()->onException(this->id_, eptr);
-            }
-#endif
+        // on_listener模式下把异常交给监听器处理, 回调可将eptr置空以忽略该异常;
+        // immedaitely_throw模式下本事件与既有语义一致, 保持不触发。
+        if (CoroutineOptions::getInstance().exception_handle == eCoExHandle::on_listener &&
+            Listener::GetTaskListener()) {
+            Listener::GetTaskListener()->onException(this->id_, this->eptr_);
         }
+#endif
     }
 
 #if ENABLE_DEBUGGER

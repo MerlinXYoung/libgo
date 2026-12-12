@@ -55,7 +55,9 @@ class RoutineSyncTimerT {
             return true;
         }
 
-        void cancel() { canceled_.store(false, std::memory_order_release); }
+        // 取消语义: invoke() 在 canceled_ 为 true 时跳过回调并返回 false.
+        // set() 会重新置为 false, 因此 TimerId 可以重复使用.
+        void cancel() { canceled_.store(true, std::memory_order_release); }
 
         bool done() const noexcept { return done_; }
 
