@@ -633,6 +633,8 @@ flowchart LR
 
 - `CoTimer` 只是 `RoutineSyncTimerT<libgo::Mutex, libgo::ConditionVariable>` 的包装；`Initialize()` 用 `go` 把 `run()` 作为协程跑在 scheduler 上（`timer.cpp:9`），也可经 `UseAloneTimerThread` 用独立线程。
 - **已确认 bug H-01（本批次已修复）**：原 `FuncWrapper::cancel()` 写的是 `canceled_.store(false)`（`routine_sync/timer.h:58`），而 `invoke()` 检查 `if (canceled_.load()) return false`（`:48`）——取消标志永远为 false，取消逻辑是死代码。修复：`cancel()` 改为 `canceled_.store(true)`（release），`set()` 仍会重新置 `false` 以复用 `TimerId`；已排定回调不再执行，`join_unschedule()` 在到期前撤除（回归 `REVIEW/verify/h01.cpp`）。
+- **poll 超时与 fd 就绪并发时死锁（已修复，上游 issue #302）**：原 `Processer::WakeupBySelf()` 持等待队列锁调用 `join_unschedule()`（等待回调锁），而定时器线程持回调锁进入 `WakeupBySelf()` 等待队列锁，形成 ABBA，此后所有等待 fd 的协程都不再被唤醒。修复：先用 CAS 抢占 `suspendId_`，失败者不加锁直接返回；获胜者先撤销定时器，再获取队列锁（回归 `test/gtest_unit/timer_race.cpp`）。
+- **`ExpireAt` 节点永久泄漏（已修复）**：原闭包捕获 `TimerIdImpl`，又存放在其内部，自引用成环。现由 `schedule()` 的可选参数 `owner` 在触发或取消之前持有节点，之后释放节点与用户闭包；`~CoTimer` 同步清理未触发的任务。`StopTimer()` 返回后，已触发的闭包也已析构完成；允许在自身回调或自身闭包的析构函数中调用 `StopTimer()`，此时不等待。
 
 ### 6.2 协程池与连接池
 

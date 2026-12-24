@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -6,6 +7,7 @@
 #include <mutex>
 
 #include "linked_skiplist.h"
+#include "switcher.h"
 
 namespace libgo {
 
@@ -34,8 +36,9 @@ class RoutineSyncTimerT {
     struct FuncWrapper {
         FuncWrapper() : mtx_(std::make_shared<MutexT>()) {}
 
-        void set(func_type const &fn) {
+        void set(func_type const &fn, std::shared_ptr<void> const &owner) {
             fn_ = fn;
+            owner_ = owner;
             canceled_.store(false, std::memory_order_release);
             reset();
         }
@@ -64,6 +67,8 @@ class RoutineSyncTimerT {
       private:
         friend class RoutineSyncTimerT;
         func_type fn_;
+        // 挂在定时器上期间对节点自身的强引用(可为空), 触发/取消/清理时释放.
+        std::shared_ptr<void> owner_;
         std::shared_ptr<MutexT> mtx_;
         std::atomic_bool canceled_{false};
         bool done_{false};
@@ -81,12 +86,14 @@ class RoutineSyncTimerT {
         return interval;
     }
 
+    // @owner: 可选, 持有id所在对象的强引用. 传入后由定时器保证id在触发或取消之前有效,
+    //         并在触发或取消之后释放owner和fn. 带owner的id不支持reschedule.
     template <typename _Clock, typename _Duration>
     void schedule(TimerId &id, const std::chrono::time_point<_Clock, _Duration> &abstime,
-                  func_type const &fn) {
+                  func_type const &fn, std::shared_ptr<void> const &owner = nullptr) {
         clock_type::time_point tp = convert(abstime);
         id.key = tp;
-        id.value.set(fn);
+        id.value.set(fn, owner);
         orderedList_.buildNode(&id);
 
         std::unique_lock<MutexT> lock(mtx_);
@@ -104,7 +111,19 @@ class RoutineSyncTimerT {
         insert(id);
     }
 
+    // 取消定时任务, 并等待正在执行的回调结束.
+    // 对于带owner的id, 还会等待已触发的闭包析构完成. 允许在自身的回调或闭包析构中调用,
+    // 此时不等待, 直接返回true.
+    // @return: 回调是否已经触发
     bool join_unschedule(TimerId &id) {
+        // 只有当前routine就是执行者时两个条件才会同时成立, 因此无须加锁
+        if (current_.load(std::memory_order_acquire) == &id &&
+            runner_.load(std::memory_order_relaxed) == &RoutineSyncPolicy::clsRef())
+            return true;
+
+        // 声明在锁之前, 保证用户闭包和节点在解锁之后才析构
+        func_type fn;
+        std::shared_ptr<void> owner;
         std::shared_ptr<MutexT> invoke_mtx = id.value.mutex();
 
         std::unique_lock<MutexT> invoke_lock(*invoke_mtx);  // ABBA
@@ -113,7 +132,27 @@ class RoutineSyncTimerT {
         std::unique_lock<MutexT> lock(mtx_);
         orderedList_.erase(&id);
 
-        return id.value.done();
+        bool done = id.value.done();
+        if (id.value.owner_) {
+            owner.swap(id.value.owner_);
+            fn.swap(id.value.fn_);
+        }
+        return done;
+    }
+
+    // 丢弃所有未触发的定时任务, 释放它们的owner和fn. 要求所有id此时仍然有效.
+    // 可以与run/join_unschedule并发, 不等待正在执行的回调.
+    void release_pending() {
+        for (;;) {
+            func_type fn;
+            std::shared_ptr<void> owner;
+            std::unique_lock<MutexT> lock(mtx_);
+            TimerId *id = orderedList_.front();
+            if (!id) return;
+            orderedList_.erase(id);
+            owner.swap(id->value.owner_);
+            fn.swap(id->value.fn_);
+        }
     }
 
   public:
@@ -130,9 +169,28 @@ class RoutineSyncTimerT {
                 orderedList_.erase(id);
 
                 if (locked) {
+                    // 无owner的id在invoke返回后可能已被使用者复用或销毁, 不能再访问;
+                    // 有owner时由这里的局部引用保证id有效.
+                    func_type fn;
+                    std::shared_ptr<void> owner;
+                    owner.swap(id->value.owner_);
+                    if (owner) {
+                        runner_.store(&RoutineSyncPolicy::clsRef(), std::memory_order_relaxed);
+                        current_.store(id, std::memory_order_release);
+                    }
                     lock.unlock();
 
                     id->value.invoke();
+
+                    if (owner) {
+                        // 在释放invoke_lock之前析构用户闭包, 使join_unschedule返回后
+                        // 使用者可以安全销毁闭包所引用的对象
+                        fn.swap(id->value.fn_);
+                        fn = nullptr;
+                        current_.store(nullptr, std::memory_order_release);
+                    }
+                    invoke_lock.unlock();
+                    owner.reset();
 
                     lock.lock();
                 }
@@ -188,6 +246,9 @@ class RoutineSyncTimerT {
     container_type orderedList_;
     ConditionVariableT cv_;
     bool exit_{false};
+    // 正在执行回调的带owner的id, 及执行它的routine. 用于识别在自身回调中取消自己
+    std::atomic<TimerId *> current_{nullptr};
+    std::atomic<RoutineSwitcherI *> runner_{nullptr};
     int64_t nextCheckAbstime_ = 0;
 };
 
