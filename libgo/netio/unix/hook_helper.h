@@ -48,6 +48,9 @@ class HookHelper {
     // 在syscall之后调用
     void OnDup(int from, int to);
 
+    // 替换fd的系统调用失败, fd仍然有效时, 恢复已移除的context
+    void Restore(int fd, FdContextPtr const& closedCtx);
+
   private:
     FdSlotPtr GetSlot(int fd);
 

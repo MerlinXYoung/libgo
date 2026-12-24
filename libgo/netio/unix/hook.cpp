@@ -4,20 +4,24 @@
 #include "../../sync/co_mutex.h"
 #include "hook_helper.h"
 #include "reactor.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <assert.h>
 #include <chrono>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <map>
 #include <netdb.h>
 #include <poll.h>
 #include <stdarg.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #if defined(LIBGO_SYS_Linux)
 #include <sys/epoll.h>
 #elif defined(LIBGO_SYS_FreeBSD)
@@ -218,54 +222,657 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
 }
 } // namespace co
 
-template <typename OriginF, typename... Args>
-static ssize_t read_write_mode(int fd, OriginF fn, const char *hook_fn_name,
-                               short int event, int timeout_so, ssize_t buflen,
-                               Args &&...args) {
-  Task *tk = Processer::GetCurrentTask();
-  DebugPrint(dbg_hook, "task(%s) hook %s(fd=%d, buflen=%d). %s coroutine.",
-             tk->DebugInfo(), hook_fn_name, fd, (int)buflen,
-             Processer::IsCoroutine() ? "In" : "Not in");
+// ---------------------------------------------------------------------------
+// 阻塞fd上的IO
+//
+// 内核fd始终保持用户设置的阻塞模式(普通线程和共享该fd的进程依赖它), 因此在协程中
+// 不能"等到就绪后直接调用": POLLOUT只表示有部分空间, 就绪事件也可能已被其他协程消费,
+// 直接调用会把整个调度线程阻塞在内核中.
+// 这里每次都以不阻塞的方式尝试, 得到EAGAIN时才挂起协程, 被唤醒后重试:
+//   * socket: 使用MSG_DONTWAIT
+//   * accept和管道: 没有对应的标志, 在ctx的锁内先poll(0)再调用
+//
+// 少数用法无法在用户态准确重现内核的语义, 仍使用"等到就绪后调用内核的阻塞操作"的方式,
+// 此时若不能立即完成, 会阻塞调度线程(见CoKernelIo):
+//   * 设置了SO_RCVLOWAT的流式socket的接收
+//   * MSG_WAITALL与MSG_PEEK、控制消息缓冲区或SO_PASSCRED同时使用
+//   * 流式发送时附带SCM_RIGHTS以外的控制消息, 或使用MSG_ZEROCOPY
+namespace {
 
-  if (!tk)
-    return fn(fd, std::forward<Args>(args)...);
+inline bool IsWouldBlock(int err) { return err == EAGAIN || err == EWOULDBLOCK; }
 
-  FdContextPtr ctx = HookHelper::getInstance().GetFdContext(fd);
+// 等待fd就绪, 并维护一次IO调用的总超时时间(SO_RCVTIMEO/SO_SNDTIMEO)
+class IoWaiter {
+public:
+  IoWaiter(FdContextPtr const &ctx, int fd, short int event, int timeout_so)
+      : ctx_(ctx), fd_(fd), event_(event) {
+    int64_t us = ctx->GetSocketTimeoutMicroSeconds(timeout_so);
+    if (us != 0) {
+      timeout_ = std::chrono::microseconds(us < 1000 ? 1000 : us);
+      deadline_ = std::chrono::steady_clock::now() + timeout_;
+    }
 
-  if (!ctx || ctx->IsNonBlocking())
-    return fn(fd, std::forward<Args>(args)...);
+    // unix socket的缓冲区已满时, 任一端shutdown都不会产生就绪事件, 需要定期重试
+    needRetry_ = event == POLLOUT && IsUnixSocket();
+  }
 
-  long socketTimeout = ctx->GetSocketTimeoutMicroSeconds(timeout_so);
-  int pollTimeout = (socketTimeout == 0)
-                        ? -1
-                        : (socketTimeout < 1000 ? 1 : socketTimeout / 1000);
+  // 等待其他协程写完
+  bool LockWrite(WriteLock &lock) {
+    if (lock.TryLock())
+      return true;
+    bool locked = lock.Lock([this]() -> int {
+      // 排队期间fd可能已关闭
+      if (!CheckFd())
+        return 0;
+      int timeout = kRetryIntervalMs;
+      return LimitByDeadline(timeout) ? timeout : 0;
+    });
+    if (locked && !CheckFd()) {
+      lock.Unlock();
+      errno = EBADF;
+      return false;
+    }
+    return locked;
+  }
 
-  struct pollfd fds;
-  fds.fd = fd;
-  fds.events = event;
-  fds.revents = 0;
+  // @return: true表示应当重试; false表示放弃, 已设置errno
+  bool Wait() {
+    if (!CheckFd())
+      return false;
 
-eintr:
-  int triggers = libgo_poll(&fds, 1, pollTimeout, true);
-  if (-1 == triggers) {
-    if (errno == EINTR)
-      goto eintr;
+    int timeout = needRetry_ ? kRetryIntervalMs : -1;
+    if (!LimitByDeadline(timeout))
+      return false;
+
+    // 连续多次"就绪"却仍然EAGAIN (如多个协程竞争同一个fd, 或未连接的unix数据报
+    // 对端队列已满), 稍作休眠以避免空转.
+    if (++fruitless_ > 3) {
+      fruitless_ = 0;
+      Pause();
+    } else {
+      struct pollfd pfd;
+      pfd.fd = fd_;
+      pfd.events = event_;
+      pfd.revents = 0;
+      int n = libgo_poll(&pfd, 1, timeout, false);
+      if (n < 0)
+        return false;
+      // 等待超时后由LimitByDeadline判断是否已到截止时间
+      if (n == 0 && !needRetry_ && !LimitByDeadline(timeout))
+        return false;
+      // fd没有关闭但无法加入reactor
+      if ((pfd.revents & POLLNVAL) && IsSameFd())
+        Pause();
+    }
+
+    return CheckFd();
+  }
+
+  // 传输了一部分数据, 准备继续. 返回false表示fd已关闭, 不能继续
+  bool OnProgress() {
+    fruitless_ = 0;
+    // 内核对unix socket写入时的每次等待单独计时, 其他情况则累计
+    if (HasDeadline() && event_ == POLLOUT && IsUnixSocket())
+      deadline_ = std::chrono::steady_clock::now() + timeout_;
+    return CheckFd();
+  }
+
+  // 一次IO分为多次系统调用时, 其间fd可能被关闭并被新的连接复用, 因此每次继续之前
+  // 都要确认, 否则会读写到别人的数据. (close在系统调用之前就会移除context)
+  bool CheckFd() {
+    if (IsSameFd())
+      return true;
+    errno = EBADF;
+    return false;
+  }
+
+  // 已传输一部分数据后, 连接是否已经出错. 此时应直接返回已传输的字节数, 把错误留在内核中,
+  // 使后续的读写、poll和SO_ERROR都能得到它.
+  // 只有POLLERR时可能是错误队列中有通知(如发送时间戳), 连接仍然正常.
+  bool IsBroken() {
+    struct pollfd pfd;
+    pfd.fd = fd_;
+    pfd.events = event_;
+    pfd.revents = 0;
+    if (CallWithoutINTR<int>(poll_f, &pfd, 1, 0) <= 0)
+      return false;
+    if (!(pfd.revents & POLLERR) || !(pfd.revents & POLLHUP))
+      return false;
+    int unread = 0;
+    if (event_ == POLLIN && ioctl_f(fd_, FIONREAD, &unread) == 0 && unread > 0)
+      return false;
+    return true;
+  }
+
+private:
+  static const int kRetryIntervalMs = 100;
+
+  bool HasDeadline() const { return timeout_.count() != 0; }
+
+  // 把timeout(毫秒, -1表示无限)限制在剩余时间之内. 已到截止时间则返回false
+  bool LimitByDeadline(int &timeout) {
+    if (!HasDeadline())
+      return true;
+    auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                    deadline_ - std::chrono::steady_clock::now())
+                    .count();
+    if (left <= 0) {
+      errno = EAGAIN;
+      return false;
+    }
+    long long ms = (left + 999) / 1000;
+    if (timeout < 0 || ms < timeout)
+      timeout = ms > INT_MAX ? INT_MAX : (int)ms;
+    return true;
+  }
+
+  bool IsUnixSocket() const {
+    return ctx_->GetSocketAttribute().domain_ == AF_UNIX;
+  }
+
+  bool IsSameFd() {
+    return HookHelper::getInstance().GetFdContext(fd_) == ctx_;
+  }
+
+  static void Pause() {
+    Processer::Suspend(std::chrono::milliseconds(1));
+    Processer::StaticCoYield();
+  }
+
+  FdContextPtr const &ctx_;
+  int fd_;
+  short int event_;
+  int fruitless_ = 0;
+  bool needRetry_;
+  std::chrono::microseconds timeout_{0};
+  std::chrono::steady_clock::time_point deadline_;
+};
+
+inline bool FailWithPendingError(FdContextPtr const &ctx) {
+  int err = ctx->TakePendingError();
+  if (!err)
+    return false;
+  errno = err;
+  return true;
+}
+
+// 等待期间内部的尝试会把errno改为EAGAIN. 调用成功时恢复调用者的errno: 部分使用者(如OpenSSL)
+// 在返回0(EOF)时会检查errno, 残留的EAGAIN会被误认为应当重试.
+class ErrnoKeeper {
+public:
+  ssize_t Return(ssize_t res) {
+    if (res >= 0)
+      errno = callerErrno_;
+    return res;
+  }
+
+private:
+  int callerErrno_ = errno;
+};
+
+// 已传输done字节后失败时的返回值
+inline ssize_t FinishPartial(FdContextPtr const &ctx, size_t done) {
+  if (done == 0)
     return -1;
-  } else if (0 == triggers) { // poll等待超时
+  switch (errno) {
+  // 这些错误从内核中取出后即被清除, 其余错误在下一次调用时会再次出现
+  case ECONNRESET:
+  case ECONNABORTED:
+  case ETIMEDOUT:
+  case EHOSTUNREACH:
+  case ENETUNREACH:
+  case ENETDOWN:
+    ctx->SetPendingError(errno);
+  }
+  return done;
+}
+
+// 执行一次尝试. 已经到达的数据优先于保存的错误, 与内核的顺序一致.
+// @return: false表示需要等待后重试
+template <typename F>
+bool TryOnce(FdContextPtr const &ctx, F const &attempt, ssize_t &res) {
+  res = CallWithoutINTR<ssize_t>(attempt);
+  if (res > 0 || (res == -1 && !IsWouldBlock(errno)))
+    return true;
+  bool isDone = res == 0;
+  if (FailWithPendingError(ctx)) {
+    res = -1;
+    return true;
+  }
+  return isDone;
+}
+
+// 反复尝试attempt, 直到得到EAGAIN以外的结果
+template <typename F>
+ssize_t CoRetry(FdContextPtr const &ctx, int fd, short int event,
+                int timeout_so, F const &attempt) {
+  ErrnoKeeper keeper;
+  ssize_t res;
+  if (TryOnce(ctx, attempt, res))
+    return keeper.Return(res);
+
+  IoWaiter waiter(ctx, fd, event, timeout_so);
+  for (;;) {
+    if (!waiter.Wait())
+      return -1;
+    if (TryOnce(ctx, attempt, res))
+      return keeper.Return(res);
+  }
+}
+
+// 确认就绪后才执行fn. 同一进程内其他协程不能在两步之间抢走就绪状态.
+template <typename F>
+ssize_t CallIfReady(FdContextPtr const &ctx, int fd, short int event,
+                    F const &fn) {
+  std::lock_guard<std::mutex> lock(ctx->GetShared().call_);
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = event;
+  pfd.revents = 0;
+  int n = CallWithoutINTR<int>(poll_f, &pfd, 1, 0);
+  if (n < 0)
+    return -1;
+  if (n == 0) {
     errno = EAGAIN;
     return -1;
   }
+  return fn();
+}
 
-retry_intr_fn:
-  ssize_t res = fn(fd, std::forward<Args>(args)...);
-  if (res == -1) {
-    if (errno == EINTR)
-      goto retry_intr_fn;
-    return -1;
+inline size_t IovLength(const struct iovec *iov, size_t iovcnt) {
+  size_t n = 0;
+  for (size_t i = 0; i < iovcnt; ++i)
+    n += iov[i].iov_len;
+  return n;
+}
+
+// 未完成的iovec. 不修改调用者的数组, 仅在需要分多次传输时才复制.
+class IovCursor {
+public:
+  IovCursor(struct msghdr &msg) : msg_(msg) {}
+
+  void Advance(size_t n) {
+    if (iov_.empty())
+      iov_.assign(msg_.msg_iov, msg_.msg_iov + msg_.msg_iovlen);
+    while (pos_ < iov_.size() && n >= iov_[pos_].iov_len) {
+      n -= iov_[pos_].iov_len;
+      ++pos_;
+    }
+    if (n > 0) {
+      iov_[pos_].iov_base = (char *)iov_[pos_].iov_base + n;
+      iov_[pos_].iov_len -= n;
+    }
+    msg_.msg_iov = iov_.data() + pos_;
+    msg_.msg_iovlen = iov_.size() - pos_;
   }
 
-  return res;
+private:
+  struct msghdr &msg_;
+  std::vector<struct iovec> iov_;
+  size_t pos_ = 0;
+};
+
+// macOS内核在同时设置MSG_WAITALL时仍会阻塞; 对Linux而言两者同时设置时前者无效
+inline int NoWaitRecvFlags(int flags) {
+  return (flags & ~MSG_WAITALL) | MSG_DONTWAIT;
 }
+
+// 等到就绪后由内核执行阻塞操作
+template <typename F>
+ssize_t CoKernelIo(FdContextPtr const &ctx, int fd, short int event,
+                   int timeout_so, F const &fn) {
+  return CoRetry(ctx, fd, event, timeout_so, [&]() -> ssize_t {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = event;
+    pfd.revents = 0;
+    int n = CallWithoutINTR<int>(poll_f, &pfd, 1, 0);
+    if (n > 0)
+      return fn();
+    if (n == 0)
+      errno = EAGAIN;
+    return -1;
+  });
+}
+
+// 数据报socket被shutdown后, 阻塞接收返回0, 而非阻塞接收始终返回EAGAIN
+inline bool IsRecvShutdown(int fd) {
+#if defined(POLLRDHUP)
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = POLLRDHUP;
+  pfd.revents = 0;
+  return CallWithoutINTR<int>(poll_f, &pfd, 1, 0) > 0 &&
+         (pfd.revents & POLLRDHUP);
+#else
+  (void)fd;
+  return false;
+#endif
+}
+
+// 接收socket数据, recvFn(flags)执行一次接收
+template <typename F>
+ssize_t CoSocketRecv(FdContextPtr const &ctx, int fd, int flags,
+                     F const &recvFn) {
+  const bool isStream = ctx->GetSocketAttribute().type_ == SOCK_STREAM;
+  if (isStream && (ctx->GetShared().recvOptions_.lowat_ || (flags & MSG_WAITALL)))
+    return CoKernelIo(ctx, fd, POLLIN, SO_RCVTIMEO,
+                      [&] { return recvFn(flags); });
+
+  flags = NoWaitRecvFlags(flags);
+  if (isStream)
+    return CoRetry(ctx, fd, POLLIN, SO_RCVTIMEO, [&] { return recvFn(flags); });
+
+  bool isFirst = true;
+  return CoRetry(ctx, fd, POLLIN, SO_RCVTIMEO, [&]() -> ssize_t {
+    ssize_t res = recvFn(flags);
+    if (res != -1 || !IsWouldBlock(errno))
+      return res;
+    if (!isFirst && IsRecvShutdown(fd)) {
+      // 再试一次, 避免丢掉shutdown之前到达的数据
+      res = recvFn(flags);
+      return res == -1 && IsWouldBlock(errno) ? 0 : res;
+    }
+    isFirst = false;
+    errno = EAGAIN;
+    return -1;
+  });
+}
+
+ssize_t SendNoWait(FdContextPtr const &ctx, int fd, const struct msghdr *msg,
+                   int flags) {
+#if defined(__APPLE__)
+  // macOS的发送路径忽略MSG_DONTWAIT, 只能临时切换为非阻塞模式
+  std::lock_guard<std::mutex> lock(ctx->GetShared().call_);
+  int fl = fcntl_f(fd, F_GETFL, 0);
+  if (fl == -1)
+    return -1;
+  fcntl_f(fd, F_SETFL, fl | O_NONBLOCK);
+  ssize_t res = sendmsg_f(fd, msg, flags);
+  int err = errno;
+  fcntl_f(fd, F_SETFL, fl);
+  errno = err;
+  return res;
+#else
+  (void)ctx;
+  return sendmsg_f(fd, msg, flags | MSG_DONTWAIT);
+#endif
+}
+
+// 流式socket按阻塞语义写完全部数据; 中途出错、超时或关闭时返回已写入的字节数.
+// 其他类型的socket保持消息边界, 一次写完.
+ssize_t SocketWriteAll(FdContextPtr const &ctx, int fd, IoWaiter &waiter,
+                       struct msghdr msg, int flags) {
+  const bool isStream = ctx->GetSocketAttribute().type_ == SOCK_STREAM;
+  const size_t total = IovLength(msg.msg_iov, msg.msg_iovlen);
+  size_t done = 0;
+  IovCursor cursor(msg);
+
+  if (FailWithPendingError(ctx))
+    return -1;
+  for (;;) {
+    ssize_t res = CallWithoutINTR<ssize_t>(SendNoWait, ctx, fd, &msg, flags);
+    if (res >= 0) {
+      done += res;
+      if (!isStream || res == 0 || done >= total)
+        return done;
+      cursor.Advance(res);
+      // 控制消息已随第一批数据发出
+      msg.msg_control = nullptr;
+      msg.msg_controllen = 0;
+#if defined(MSG_NOSIGNAL)
+      // 已写入一部分时, 内核的阻塞写不会触发SIGPIPE, 只返回已写入的字节数
+      flags |= MSG_NOSIGNAL;
+#endif
+      if (!waiter.OnProgress())
+        return done;
+    } else if (!IsWouldBlock(errno) || !waiter.Wait()) {
+      return FinishPartial(ctx, done);
+    }
+
+    if (done > 0 && waiter.IsBroken())
+      return done;
+  }
+}
+
+// 流式发送能否拆成多次
+inline bool IsSplittable(struct msghdr const &msg, int flags) {
+#if defined(MSG_ZEROCOPY)
+  // 使用者按send的次数匹配完成通知
+  if (flags & MSG_ZEROCOPY)
+    return false;
+#endif
+  (void)flags;
+  // 传递的fd只随第一段数据发出, 其他控制消息(如凭据)则作用于全部数据
+  struct msghdr *m = const_cast<struct msghdr *>(&msg);
+  for (struct cmsghdr *c = msg.msg_control ? CMSG_FIRSTHDR(m) : nullptr; c;
+       c = CMSG_NXTHDR(m, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+      return false;
+  }
+  return true;
+}
+
+ssize_t CoSocketWrite(FdContextPtr const &ctx, int fd, struct msghdr const &msg,
+                      int flags) {
+  ErrnoKeeper keeper;
+  IoWaiter waiter(ctx, fd, POLLOUT, SO_SNDTIMEO);
+  if (ctx->GetSocketAttribute().type_ != SOCK_STREAM)
+    return keeper.Return(SocketWriteAll(ctx, fd, waiter, msg, flags));
+
+  // 一次写入可能分多次完成, 期间不能插入其他协程写入的数据
+  WriteLock &lock = ctx->GetShared().write_;
+  if (!waiter.LockWrite(lock))
+    return -1;
+  ssize_t res =
+      IsSplittable(msg, flags)
+          ? SocketWriteAll(ctx, fd, waiter, msg, flags)
+          : CoKernelIo(ctx, fd, POLLOUT, SO_SNDTIMEO,
+                       [&] { return sendmsg_f(fd, &msg, flags); });
+  int err = errno;
+  lock.Unlock();
+  errno = err;
+  return keeper.Return(res);
+}
+
+// 流式socket的recv(MSG_WAITALL): 收满, 或遇到EOF、出错、超时后返回已收到的字节数.
+// 与内核的差异: 不会在带外数据标记和SCM_RIGHTS边界处停下.
+ssize_t CoSocketReadAll(FdContextPtr const &ctx, int fd, struct msghdr *out,
+                        int flags) {
+  ErrnoKeeper keeper;
+  struct msghdr msg = *out;   // 不含控制消息缓冲区, 见IsWaitAll
+  const size_t total = IovLength(msg.msg_iov, msg.msg_iovlen);
+  size_t done = 0;
+  IovCursor cursor(msg);
+  IoWaiter waiter(ctx, fd, POLLIN, SO_RCVTIMEO);
+  flags = NoWaitRecvFlags(flags);
+  for (;;) {
+    ssize_t res = CallWithoutINTR<ssize_t>(recvmsg_f, fd, &msg, flags);
+    // 已经到达的数据优先于保存的错误
+    if (res <= 0 && done == 0 && (res == 0 || IsWouldBlock(errno)) &&
+        FailWithPendingError(ctx))
+      return -1;
+    if (res >= 0) {
+      if (done == 0) {
+        out->msg_namelen = msg.msg_namelen;
+        out->msg_controllen = msg.msg_controllen;
+        out->msg_flags = msg.msg_flags;
+      }
+      done += res;
+      if (res == 0 || done >= total)
+        return keeper.Return(done);
+      cursor.Advance(res);
+      msg.msg_name = nullptr;
+      msg.msg_namelen = 0;
+      if (!waiter.OnProgress())
+        return keeper.Return(done);
+    } else if (!IsWouldBlock(errno) || !waiter.Wait()) {
+      return keeper.Return(FinishPartial(ctx, done));
+    }
+
+    if (done > 0 && waiter.IsBroken())
+      return keeper.Return(done);
+  }
+}
+
+// 不超过PIPE_BUF的写入是原子的, 且管道可写时不会阻塞; 更大的写入拆成多次.
+ssize_t CoPipeWrite(FdContextPtr const &ctx, int fd, const struct iovec *iov,
+                    int iovcnt) {
+  const size_t total = IovLength(iov, iovcnt);
+  if (total <= PIPE_BUF) {
+    return CoRetry(ctx, fd, POLLOUT, SO_SNDTIMEO, [&] {
+      return CallIfReady(ctx, fd, POLLOUT,
+                         [&] { return writev_f(fd, iov, iovcnt); });
+    });
+  }
+
+  ErrnoKeeper keeper;
+  size_t done = 0;
+  IoWaiter waiter(ctx, fd, POLLOUT, SO_SNDTIMEO);
+  for (int i = 0; i < iovcnt; ++i) {
+    size_t off = 0;
+    while (off < iov[i].iov_len) {
+      if (done > 0 && !waiter.CheckFd())
+        return keeper.Return(done);
+      const char *p = (const char *)iov[i].iov_base + off;
+      size_t len = std::min<size_t>(iov[i].iov_len - off, PIPE_BUF);
+      ssize_t res = CoRetry(ctx, fd, POLLOUT, SO_SNDTIMEO, [&] {
+        return CallIfReady(ctx, fd, POLLOUT,
+                           [&] { return write_f(fd, p, len); });
+      });
+      if (res <= 0)
+        return keeper.Return(done > 0 ? (ssize_t)done : res);
+      done += res;
+      off += res;
+    }
+  }
+  return keeper.Return(done);
+}
+
+// 需要由协程等待时返回ctx, 否则返回空, 此时应直接调用原函数
+FdContextPtr GetBlockingContext(int fd, const char *hook_fn_name) {
+  Task *tk = Processer::GetCurrentTask();
+  DebugPrint(dbg_hook, "task(%s) hook %s(fd=%d). %s coroutine.",
+             tk->DebugInfo(), hook_fn_name, fd,
+             Processer::IsCoroutine() ? "In" : "Not in");
+
+  if (!tk)
+    return FdContextPtr();
+
+  FdContextPtr ctx = HookHelper::getInstance().GetFdContext(fd);
+  if (!ctx || ctx->IsNonBlocking())
+    return FdContextPtr();
+  return ctx;
+}
+
+// read/write系列被换成了recv/sendmsg. 如果socket经由无法hook的途径关闭, 且fd号被普通文件
+// 复用, 会得到ENOTSOCK: 此时没有传输任何数据, 清除失效的context并改用原函数.
+inline bool IsStaleContext(FdContextPtr const &ctx, int fd, ssize_t res) {
+  if (res != -1 || errno != ENOTSOCK)
+    return false;
+  if (HookHelper::getInstance().GetFdContext(fd) == ctx)
+    HookHelper::getInstance().OnClose(fd);
+  return true;
+}
+
+// 这些标志本身就要求立即返回, 或不等待普通数据
+inline bool IsImmediateRecv(int flags) {
+  int mask = MSG_DONTWAIT | MSG_OOB;
+#if defined(MSG_ERRQUEUE)
+  mask |= MSG_ERRQUEUE;
+#endif
+  return !!(flags & mask);
+}
+
+inline bool IsImmediateSend(int flags) {
+  int mask = MSG_DONTWAIT;
+#if defined(MSG_FASTOPEN)
+  // 相当于connect+send, 非阻塞时返回EINPROGRESS, 不适用重试流程
+  mask |= MSG_FASTOPEN;
+#endif
+  return !!(flags & mask);
+}
+
+// 是否由CoSocketReadAll完成MSG_WAITALL, 否则由内核完成
+inline bool IsWaitAll(FdContextPtr const &ctx, int flags,
+                      bool hasControl = false) {
+  return (flags & MSG_WAITALL) && !(flags & MSG_PEEK) && !hasControl &&
+         !ctx->GetShared().recvOptions_.passCred_ && !ctx->GetShared().recvOptions_.lowat_ &&
+         ctx->GetSocketAttribute().type_ == SOCK_STREAM;
+}
+
+// write/writev写SOCK_SEQPACKET时, 内核会附带MSG_EOR
+inline int WriteFlags(FdContextPtr const &ctx) {
+#if defined(SOCK_SEQPACKET) && defined(MSG_EOR)
+  if (ctx->GetSocketAttribute().type_ == SOCK_SEQPACKET)
+    return MSG_EOR;
+#endif
+  return 0;
+}
+
+inline struct msghdr MakeMsg(struct iovec *iov, size_t iovcnt) {
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = iov;
+  msg.msg_iovlen = iovcnt;
+  return msg;
+}
+
+inline struct iovec MakeIov(const void *buf, size_t len) {
+  struct iovec iov;
+  iov.iov_base = const_cast<void *>(buf);
+  iov.iov_len = len;
+  return iov;
+}
+
+// dup2/dup3会隐式关闭newfd. 与close一样必须在系统调用之前移除context, 否则正在newfd上
+// 分多次传输的协程会误以为fd没有变化.
+template <typename F>
+int ReplaceFd(int oldfd, int newfd, F const &fn) {
+  HookHelper &helper = HookHelper::getInstance();
+  // oldfd无效时系统调用必定失败, newfd保持不变
+  if (fcntl_f(oldfd, F_GETFD) == -1)
+    return fn();
+
+  FdContextPtr closedCtx = helper.GetFdContext(newfd);
+  helper.OnClose(newfd);
+  int ret = fn();
+  if (ret < 0) {
+    int err = errno;
+    helper.Restore(newfd, closedCtx);
+    errno = err;
+    return ret;
+  }
+  helper.OnDup(oldfd, newfd);
+  return ret;
+}
+
+// socket()/socketpair()的type参数可以附带创建标志, 它们不属于socket类型
+inline bool HasNonBlockFlag(int type) {
+#if defined(SOCK_NONBLOCK)
+  return !!(type & SOCK_NONBLOCK);
+#else
+  (void)type;
+  return false;
+#endif
+}
+
+inline int StripTypeFlags(int type) {
+#if defined(SOCK_NONBLOCK)
+  type &= ~SOCK_NONBLOCK;
+#endif
+#if defined(SOCK_CLOEXEC)
+  type &= ~SOCK_CLOEXEC;
+#endif
+  return type;
+}
+
+} // namespace
+
+// 动态库(libpq/hiredis等)中的系统调用必须能绑定到下面的hook函数.
+// 以-fvisibility=hidden编译本库时(xmake的release模式默认如此), 若不显式导出,
+// 这些调用会直接进入libc, 阻塞整个调度线程, 且没有任何提示.
+#pragma GCC visibility push(default)
 
 extern "C" {
 
@@ -347,8 +954,9 @@ int socket(int domain, int type, int protocol) {
 
   int sock = socket_f(domain, type, protocol);
   if (sock >= 0) {
-    HookHelper::getInstance().OnCreate(sock, eFdType::eSocket, false,
-                                       SocketAttribute(domain, type, protocol));
+    HookHelper::getInstance().OnCreate(
+        sock, eFdType::eSocket, HasNonBlockFlag(type),
+        SocketAttribute(domain, StripTypeFlags(type), protocol));
   }
 
   DebugPrint(dbg_hook, "task(%s) hook socket, returns %d.", tk->DebugInfo(),
@@ -365,10 +973,12 @@ int socketpair(int domain, int type, int protocol, int sv[2]) {
 
   int res = socketpair_f(domain, type, protocol, sv);
   if (res == 0) {
-    HookHelper::getInstance().OnCreate(sv[0], eFdType::eSocket, false,
-                                       SocketAttribute(domain, type, protocol));
-    HookHelper::getInstance().OnCreate(sv[1], eFdType::eSocket, false,
-                                       SocketAttribute(domain, type, protocol));
+    SocketAttribute attr(domain, StripTypeFlags(type), protocol);
+    bool isNonBlocking = HasNonBlockFlag(type);
+    HookHelper::getInstance().OnCreate(sv[0], eFdType::eSocket, isNonBlocking,
+                                       attr);
+    HookHelper::getInstance().OnCreate(sv[1], eFdType::eSocket, isNonBlocking,
+                                       attr);
   }
   return res;
 }
@@ -467,11 +1077,21 @@ int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     return -1;
   }
 
-  int sock = read_write_mode(sockfd, accept_f, "accept", POLLIN, SO_RCVTIMEO, 0,
-                             addr, addrlen);
+  int sock;
+  if (!GetBlockingContext(sockfd, "accept")) {
+    sock = accept_f(sockfd, addr, addrlen);
+  } else {
+    sock = CoRetry(ctx, sockfd, POLLIN, SO_RCVTIMEO, [&] {
+      return CallIfReady(ctx, sockfd, POLLIN,
+                         [&] { return accept_f(sockfd, addr, addrlen); });
+    });
+  }
   if (sock >= 0) {
     HookHelper::getInstance().OnCreate(sock, eFdType::eSocket, false,
                                        ctx->GetSocketAttribute());
+    FdContextPtr newCtx = HookHelper::getInstance().GetFdContext(sock);
+    if (newCtx)
+      newCtx->InheritOptions(*ctx);
   }
   return sock;
 }
@@ -479,85 +1099,154 @@ int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
 ssize_t read(int fd, void *buf, size_t count) {
   if (!read_f)
     initHook();
-  return read_write_mode(fd, read_f, "read", POLLIN, SO_RCVTIMEO, count, buf,
-                         count);
+  FdContextPtr ctx = GetBlockingContext(fd, "read");
+  if (!ctx || count == 0)
+    return read_f(fd, buf, count);
+  if (ctx->IsSocket()) {
+    ssize_t res = CoSocketRecv(
+        ctx, fd, 0, [&](int fl) { return recv_f(fd, buf, count, fl); });
+    return IsStaleContext(ctx, fd, res) ? read_f(fd, buf, count) : res;
+  }
+  return CoRetry(ctx, fd, POLLIN, SO_RCVTIMEO, [&] {
+    return CallIfReady(ctx, fd, POLLIN, [&] { return read_f(fd, buf, count); });
+  });
 }
 
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
   if (!readv_f)
     initHook();
-  size_t buflen = 0;
-  for (int i = 0; i < iovcnt; ++i)
-    buflen += iov[i].iov_len;
-  return read_write_mode(fd, readv_f, "readv", POLLIN, SO_RCVTIMEO, buflen, iov,
-                         iovcnt);
+  FdContextPtr ctx = GetBlockingContext(fd, "readv");
+  if (!ctx || iovcnt <= 0 || iovcnt > IOV_MAX || IovLength(iov, iovcnt) == 0)
+    return readv_f(fd, iov, iovcnt);
+  if (ctx->IsSocket()) {
+    ssize_t res = CoSocketRecv(ctx, fd, 0, [&](int fl) {
+      struct msghdr msg = MakeMsg(const_cast<struct iovec *>(iov), iovcnt);
+      return recvmsg_f(fd, &msg, fl);
+    });
+    return IsStaleContext(ctx, fd, res) ? readv_f(fd, iov, iovcnt) : res;
+  }
+  return CoRetry(ctx, fd, POLLIN, SO_RCVTIMEO, [&] {
+    return CallIfReady(ctx, fd, POLLIN,
+                       [&] { return readv_f(fd, iov, iovcnt); });
+  });
 }
 
 ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
   if (!recv_f)
     initHook();
-  return read_write_mode(sockfd, recv_f, "recv", POLLIN, SO_RCVTIMEO, len, buf,
-                         len, flags);
+  FdContextPtr ctx = GetBlockingContext(sockfd, "recv");
+  if (!ctx || !ctx->IsSocket() || IsImmediateRecv(flags))
+    return recv_f(sockfd, buf, len, flags);
+  if (IsWaitAll(ctx, flags)) {
+    struct iovec iov = MakeIov(buf, len);
+    struct msghdr msg = MakeMsg(&iov, 1);
+    return CoSocketReadAll(ctx, sockfd, &msg, flags);
+  }
+  return CoSocketRecv(ctx, sockfd, flags, [&](int fl) {
+    return recv_f(sockfd, buf, len, fl);
+  });
 }
 
 ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
                  struct sockaddr *src_addr, socklen_t *addrlen) {
   if (!recvfrom_f)
     initHook();
-  return read_write_mode(sockfd, recvfrom_f, "recvfrom", POLLIN, SO_RCVTIMEO,
-                         len, buf, len, flags, src_addr, addrlen);
+  FdContextPtr ctx = GetBlockingContext(sockfd, "recvfrom");
+  if (!ctx || !ctx->IsSocket() || IsImmediateRecv(flags))
+    return recvfrom_f(sockfd, buf, len, flags, src_addr, addrlen);
+  if (IsWaitAll(ctx, flags) && (!src_addr || addrlen)) {
+    struct iovec iov = MakeIov(buf, len);
+    struct msghdr msg = MakeMsg(&iov, 1);
+    msg.msg_name = src_addr;
+    msg.msg_namelen = src_addr ? *addrlen : 0;
+    ssize_t res = CoSocketReadAll(ctx, sockfd, &msg, flags);
+    if (res >= 0 && src_addr)
+      *addrlen = msg.msg_namelen;
+    return res;
+  }
+  return CoSocketRecv(ctx, sockfd, flags, [&](int fl) {
+    return recvfrom_f(sockfd, buf, len, fl, src_addr, addrlen);
+  });
 }
 
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
   if (!recvmsg_f)
     initHook();
-  size_t buflen = 0;
-  for (size_t i = 0; i < msg->msg_iovlen; ++i)
-    buflen += msg->msg_iov[i].iov_len;
-  return read_write_mode(sockfd, recvmsg_f, "recvmsg", POLLIN, SO_RCVTIMEO,
-                         buflen, msg, flags);
+  FdContextPtr ctx = GetBlockingContext(sockfd, "recvmsg");
+  if (!ctx || !ctx->IsSocket() || IsImmediateRecv(flags))
+    return recvmsg_f(sockfd, msg, flags);
+  if (IsWaitAll(ctx, flags, msg->msg_control && msg->msg_controllen > 0))
+    return CoSocketReadAll(ctx, sockfd, msg, flags);
+  return CoSocketRecv(ctx, sockfd, flags,
+                      [&](int fl) { return recvmsg_f(sockfd, msg, fl); });
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
   if (!write_f)
     initHook();
-  return read_write_mode(fd, write_f, "write", POLLOUT, SO_SNDTIMEO, count, buf,
-                         count);
+  FdContextPtr ctx = GetBlockingContext(fd, "write");
+  if (!ctx)
+    return write_f(fd, buf, count);
+  struct iovec iov = MakeIov(buf, count);
+  if (ctx->IsSocket()) {
+    ssize_t res = CoSocketWrite(ctx, fd, MakeMsg(&iov, 1), WriteFlags(ctx));
+    return IsStaleContext(ctx, fd, res) ? write_f(fd, buf, count) : res;
+  }
+  if (count == 0)
+    return write_f(fd, buf, count);
+  return CoPipeWrite(ctx, fd, &iov, 1);
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
   if (!writev_f)
     initHook();
-  size_t buflen = 0;
-  for (int i = 0; i < iovcnt; ++i)
-    buflen += iov[i].iov_len;
-  return read_write_mode(fd, writev_f, "writev", POLLOUT, SO_SNDTIMEO, buflen,
-                         iov, iovcnt);
+  FdContextPtr ctx = GetBlockingContext(fd, "writev");
+  if (!ctx || iovcnt <= 0 || iovcnt > IOV_MAX || IovLength(iov, iovcnt) == 0)
+    return writev_f(fd, iov, iovcnt);
+  if (ctx->IsSocket()) {
+    ssize_t res = CoSocketWrite(
+        ctx, fd, MakeMsg(const_cast<struct iovec *>(iov), iovcnt),
+        WriteFlags(ctx));
+    return IsStaleContext(ctx, fd, res) ? writev_f(fd, iov, iovcnt) : res;
+  }
+  return CoPipeWrite(ctx, fd, iov, iovcnt);
 }
 
 ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
   if (!send_f)
     initHook();
-  return read_write_mode(sockfd, send_f, "send", POLLOUT, SO_SNDTIMEO, len, buf,
-                         len, flags);
+  FdContextPtr ctx = GetBlockingContext(sockfd, "send");
+  if (!ctx || !ctx->IsSocket() || IsImmediateSend(flags))
+    return send_f(sockfd, buf, len, flags);
+  struct iovec iov = MakeIov(buf, len);
+  return CoSocketWrite(ctx, sockfd, MakeMsg(&iov, 1), flags);
 }
 
 ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
                const struct sockaddr *dest_addr, socklen_t addrlen) {
   if (!sendto_f)
     initHook();
-  return read_write_mode(sockfd, sendto_f, "sendto", POLLOUT, SO_SNDTIMEO, len,
-                         buf, len, flags, dest_addr, addrlen);
+  FdContextPtr ctx = GetBlockingContext(sockfd, "sendto");
+  // 地址长度无效时sendto返回EINVAL, 而sendmsg会忽略地址或将其截断
+  const bool isBadAddr =
+      dest_addr && (addrlen == 0 || addrlen > sizeof(struct sockaddr_storage));
+  if (!ctx || !ctx->IsSocket() || IsImmediateSend(flags) || isBadAddr)
+    return sendto_f(sockfd, buf, len, flags, dest_addr, addrlen);
+  struct iovec iov = MakeIov(buf, len);
+  struct msghdr msg = MakeMsg(&iov, 1);
+  msg.msg_name = const_cast<struct sockaddr *>(dest_addr);
+  msg.msg_namelen = dest_addr ? addrlen : 0;
+  return CoSocketWrite(ctx, sockfd, msg, flags);
 }
 
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
   if (!sendmsg_f)
     initHook();
-  size_t buflen = 0;
-  for (size_t i = 0; i < msg->msg_iovlen; ++i)
-    buflen += msg->msg_iov[i].iov_len;
-  return read_write_mode(sockfd, sendmsg_f, "sendmsg", POLLOUT, SO_SNDTIMEO,
-                         buflen, msg, flags);
+  FdContextPtr ctx = GetBlockingContext(sockfd, "sendmsg");
+  if (!ctx || !ctx->IsSocket() || IsImmediateSend(flags) ||
+      msg->msg_iovlen > IOV_MAX)
+    return sendmsg_f(sockfd, msg, flags);
+  return CoSocketWrite(ctx, sockfd, *msg, flags);
 }
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
@@ -1123,9 +1812,21 @@ int setsockopt(int sockfd, int level, int optname, const void *optval,
       FdContextPtr ctx = HookHelper::getInstance().GetFdContext(sockfd);
       if (ctx) {
         const timeval &tv = *(const timeval *)optval;
-        int microseconds = tv.tv_sec * 1000000 + tv.tv_usec;
+        int64_t microseconds = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
         ctx->OnSetSocketTimeout(optname, microseconds);
       }
+    } else if (optname == SO_RCVLOWAT) {
+      FdContextPtr ctx = HookHelper::getInstance().GetFdContext(sockfd);
+      // 负数被内核视为INT_MAX
+      const int lowat = *(const int *)optval;
+      if (ctx)
+        ctx->GetShared().recvOptions_.lowat_ = lowat > 1 || lowat < 0;
+#if defined(SO_PASSCRED)
+    } else if (optname == SO_PASSCRED) {
+      FdContextPtr ctx = HookHelper::getInstance().GetFdContext(sockfd);
+      if (ctx)
+        ctx->GetShared().recvOptions_.passCred_ = *(const int *)optval != 0;
+#endif
     }
   }
 
@@ -1151,12 +1852,7 @@ int dup2(int oldfd, int newfd) {
   if (newfd < 0 || oldfd < 0 || oldfd == newfd)
     return dup2_f(oldfd, newfd);
 
-  int ret = dup2_f(oldfd, newfd);
-  if (ret < 0)
-    return ret;
-
-  HookHelper::getInstance().OnDup(oldfd, newfd);
-  return ret;
+  return ReplaceFd(oldfd, newfd, [&] { return dup2_f(oldfd, newfd); });
 }
 // TODO: support FD_CLOEXEC
 int dup3(int oldfd, int newfd, int flags) {
@@ -1170,12 +1866,7 @@ int dup3(int oldfd, int newfd, int flags) {
   if (newfd < 0 || oldfd < 0 || oldfd == newfd)
     return dup3_f(oldfd, newfd, flags);
 
-  int ret = dup3_f(oldfd, newfd, flags);
-  if (ret < 0)
-    return ret;
-
-  HookHelper::getInstance().OnDup(oldfd, newfd);
-  return ret;
+  return ReplaceFd(oldfd, newfd, [&] { return dup3_f(oldfd, newfd, flags); });
 }
 
 int fclose(FILE *fp) {
@@ -1281,6 +1972,8 @@ ATTRIBUTE_WEAK int __usleep(useconds_t usec) {
 #endif
 
 } // extern "C"
+
+#pragma GCC visibility pop
 
 namespace co {
 

@@ -46,6 +46,7 @@ class ReactorElement {
 
     int fd_;
     short int event_ = 0;
+    bool closed_ = false;
 
     EntryList in_;
     EntryList out_;

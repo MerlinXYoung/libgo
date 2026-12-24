@@ -104,32 +104,20 @@ struct RutexWaiter : public LinkedNode, public DebuggerId<RutexWaiter> {
     }
 
     void wake_by_timer() {
-        std::unique_lock<std::mutex> lock(wakeMtx_, std::defer_lock);
-        if (!lock.try_lock()) {
-            RS_DBG(dbg_rutex, "rw=%ld | %s | try_lock=0", id(), __func__);
-            return;
-        }
-
+        // 谁成功摘链, 谁负责唤醒: 必须先摘链再加wakeMtx_.
+        // 反过来会使notify_one因try_lock失败而放弃唤醒, 但它已经摘链,
+        // 随后这里摘链失败也放弃, 等待者就永远不会被唤醒.
         if (!safe_unlink()) {
             RS_DBG(dbg_rutex, "rw=%ld | %s | safe_unlink failed", id(), __func__);
             return;
         }
 
-        if (wake(waiter_state_timeout)) {
-            RS_DBG(dbg_rutex, "rw=%ld | %s | wake success", id(), __func__);
-            return;
-        }
-
-        if (!waked_.load(std::memory_order_relaxed)) {
-            RS_DBG(dbg_rutex, "rw=%ld | %s | wake failed, retry delay=%d", id(), __func__,
-                   (int)delayMs_);
-            // 可能还没来得及sleep, 往后等一等
-            RoutineSyncTimer::getInstance().reschedule(
-                timerId_, RoutineSyncTimer::now() + std::chrono::milliseconds(delayMs_));
-            delayMs_ = delayMs_ << 1;
-        } else {
-            RS_DBG(dbg_rutex, "rw=%ld | %s | wake failed, needn't retry.", id(), __func__);
-        }
+        // 摘链成功后, notify已找不到这个等待者, 而等待者在被唤醒之前不会执行join,
+        // 因此这里不会长时间等锁, 也不会与join互相等待.
+        std::unique_lock<std::mutex> lock(wakeMtx_);
+        bool waked = wake(waiter_state_timeout);
+        (void)waked;
+        RS_DBG(dbg_rutex, "rw=%ld | %s | wake=%d", id(), __func__, (int)waked);
     }
 
     inline bool safe_unlink();
@@ -165,7 +153,6 @@ struct RutexWaiter : public LinkedNode, public DebuggerId<RutexWaiter> {
     RoutineSyncTimer::TimerId timerId_{};
     bool hasAbsTime_{false};
     std::atomic_bool waked_{false};
-    int delayMs_ = 1;
     int state_{waiter_state_none};
     std::mutex wakeMtx_;
     std::atomic<RutexBase *> owner_{nullptr};

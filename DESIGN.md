@@ -441,7 +441,7 @@ classDiagram
 2. **挂起协程**：`rw.mark()` → `LibgoSwitcher::mark()` → `Processer::Suspend()`（Task 进入 block 队列，拿到 `SuspendEntry`）；`rw.sleep()` → `StaticCoYield()` 让出栈；OS 线程继续跑别的协程。
 3. **唤醒**：通知方 `rutex_.notify_one()` 经 `switcher_->wake()` → `Processer::Wakeup(entry)` 把 Task 移回 runnable。
 4. **ABBA 握手**：notifier 先拿 `rw->wakeMtx_` 再摘链；waiter 的 `join()` 先置 `waked_`、摘链、再阻塞在 `wakeMtx_` 上，保证 `state_` 在 waiter 读取前已就绪（`rutex.h:136-159, 289-305`）。
-5. **超时**：`RutexWaiter::sleep()` 在定时器上注册 `wake_by_timer`，用 `wakeMtx_.try_lock()` 与常规通知仲裁。
+5. **超时**：`RutexWaiter::sleep()` 在定时器上注册 `wake_by_timer`，与常规通知以“谁成功摘链谁负责唤醒”仲裁。原先定时器先 `try_lock(wakeMtx_)` 再摘链，两者同时发生时都会放弃唤醒，等待者永久挂起（已修复，回归 `test/gtest_unit/rutex_timeout.cpp`）。
 
 `mark/sleep/wake` 三段式接口刻意允许 `mark→wake→sleep` 与 `mark→sleep→wake` 两种时序（`switcher.h:21-51` 注释），这是协议正确性的关键契约。
 
@@ -611,7 +611,10 @@ sequenceDiagram
 
 - **Hook 的双重机制**：动态 `dlsym` 与静态 glibc `__xxx` 弱符号并存，任一必需符号缺失就 `exit(1)`（`hook.cpp:1244-1261`）。静态Hook 文件 `static_hook.cpp` 刻意 `#undef ENABLE_HOOK` 只做强制链接。
 - **epoll 未被 Hook**：`epoll_wait` 的 hook 主体仍被注释（`hook.cpp:1069-1077`），只保留 `libgo_epoll_wait()` 作为可选 API；**本批次已修复**其 timeout 语义（无 FdContext 时走真实阻塞 `epoll_wait(timeout)`；协程路径去掉无意义的 `POLLOUT` 订阅、`timeout==0` 直接透传；回归 `REVIEW/verify/m15.cpp`，§7 M-15）。
-- **ET + 读一次**：`ReactorElement` 按 fd 方向维护四张等待表，事件到来唤醒当时登记的所有等待者，随后 `DelEvent` 缩减订阅；`read_write_mode` 唤醒后只调用一次真实 syscall，若被其他消费者抢走数据则返回 EAGAIN（§7 M-10）。
+- **阻塞 fd 上的读写（已重写）**：内核 fd 保持阻塞模式，协程中以 `MSG_DONTWAIT`（socket）或“锁内 `poll(0)` 后调用”（管道、`accept`）尝试，遇到 `EAGAIN` 才挂起，唤醒后重试；流式写入循环到写完，期间持有按到达顺序交接的 `WriteLock`。每次继续之前确认 fd 仍是原来的对象，已关闭则返回 `EBADF`。原先“等到就绪后直接调用”会在缓冲区不足、多个等待者或 fd 被复用时阻塞整个调度线程。
+  - **仍可能阻塞调度线程**：设置了 `SO_RCVLOWAT` 的流式接收；`MSG_WAITALL` 与 `MSG_PEEK`、控制消息缓冲区或 `SO_PASSCRED` 同时使用；流式发送附带 `SCM_RIGHTS` 以外的控制消息或使用 `MSG_ZEROCOPY`。这些用法的语义无法在用户态准确重现，交由内核完成。
+  - **与内核的差异**：`MSG_WAITALL` 不在带外数据标记和 `SCM_RIGHTS` 边界处停下；unix socket 写入挂起时，`shutdown` 最多约 100ms 后才被发现。
+- **hook 符号必须导出**：以 `-fvisibility=hidden` 编译（xmake release 默认如此）时，若不导出，动态库（libpq、hiredis 等）的调用会绕过 hook 且没有提示。`hook.cpp` 用 `#pragma GCC visibility` 固定导出。
 - **风险现状（2026-12-12 修复批次后）**：已修复 `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` 源 fd（H-04）、connect 改查 `SO_ERROR` 区分 `ECONNREFUSED`（H-08）、`libgo_poll` 全无效 fd 的返回值/errno（M-14）与 `libgo_epoll_wait` timeout（M-15），并新增可 hook 的 `close_range()` 清理（M-13，裸 `syscall(SYS_close*)` 仍属文档化限制）。**仍存在**：fd 以「号码」为身份、无代际标记的 close/复用 ABA（H-07，Inconclusive）；Windows 选择器 `Interrupter::reset()` 死循环（H-11，Windows-only）。
 
 ---
@@ -688,7 +691,7 @@ flowchart LR
 | M-07 | `defer/defer.h:34-40,47-49` | `operator=` 缺 `return *this`；析构回调无 try/catch；「最后 defer」单槽在嵌套销毁时悬空 | UB / terminate / 悬空指针 | 已实测确认（`m07_assign_return` 编译告警 defer.h:40 + `m07_defer` throw → terminate exit 134）；**已修复**（补 `return *this`、析构 `noexcept` 吞异常，回归用例 `REVIEW/verify/m07.cpp`；「最后 defer」嵌套销毁悬空仍为静态风险） |
 | M-08 | `debug/listener.h:97-103`, `debug/debugger.cpp:70` | 全局 `TaskListener*` 裸指针无同步/生命周期管理，回调在所有 scheduler 线程触发；`GetCurrentTaskDebugInfo()` 无 null 检查 | 数据竞争 / native 线程调用崩溃 | 静态分析 |
 | M-09 | `routine_sync/channel.h:58,161,234-243` | 无缓冲 channel 把**栈上** `ConditionVariable` 指针发布到 `pushWaiting_/popWaiting_`；任务被取消/调度器关闭时无清理 | 悬空指针 / UAF | 静态分析 / 待复现 |
-| M-10 | `netio/unix/hook.cpp:194-213`, `epoll_reactor.cpp:60` | `read_write_mode` 唤醒后只做一次真实 syscall，ET 模式下多个等待者被同时唤醒，先者读空则后者得到 EAGAIN | 阻塞 fd 违反 POSIX 阻塞语义，应用须处理 EAGAIN | 静态分析 |
+| M-10 | `netio/unix/hook.cpp` | 多个等待者被同时唤醒，后到者读空后执行真实的阻塞调用 | 阻塞整个调度线程（原文所写“得到 EAGAIN”有误） | **已修复**：改为非阻塞尝试并重新等待（回归 `test/gtest_unit/hook/blocking_io.cpp`） |
 | M-11 | `scheduler/processer.cpp:308-327`, `routine_sync/timer.h:105-115` | 定时挂起被 IO 事件先唤醒后，旧 timer 回调用旧 `entry` 唤醒失败（代际校验），但 `isInTimer_/schedTimer_` 未清理、旧 timer 未撤销；lambda 捕获裸 `Task*` | 状态残留导致下次定时挂起走错误分支；Task 回收后 UAF 隐患 | 静态分析 / 待复现 |
 | M-12 | `scheduler/scheduler.h:16,128`, `scheduler.cpp:76`, `syntax_helper.h:32-37` | `opt_affinity` 存了从不读取；`processers_` 是无锁 deque，dispatcher push 与 AddTask 读并发；`stop_/lastActive_/active_/markTick_` 等跨线程标量用 volatile/普通而非 atomic | 亲和性功能失效；deque 数据竞争/损坏；形式 UB | 静态分析 / 待复现（deque 并发损坏） |
 | M-13 | `netio/unix/hook.cpp:850-868,1061`, `hook_helper.h:36-37` | 部分 close 变体（close_range/syscall(SYS_close)/exec 自动关闭等）无法 Hook，FdContext 残留直到该 fd 号下次被创建 | 长进程 fd 高频变动时内存增长 + 陈旧 context 被复用 | 已实测确认（`repro_m13_close_variants`：close_range/SYS_close 后 context PRESENT，hooked close → ABSENT）；**已修复（libc `close_range()` 路径）**：新增可 hook 的 `close_range()` → `OnCloseRange` 逐 fd `OnClose`（`CLOSE_RANGE_CLOEXEC` 只标记不关闭，保留 context）；裸 `syscall(SYS_close/SYS_close_range)` 无 libc 符号可拦截，属文档化限制（原始 repro 因此仍 CONFIRMED）；回归用例 `REVIEW/verify/m13.cpp` |

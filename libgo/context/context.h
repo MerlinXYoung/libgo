@@ -49,11 +49,9 @@ public:
         libgo_jump_fcontext(&ctx_, GetTlsContext(), 0);
     }
 
-    fcontext_t& GetTlsContext()
-    {
-        static thread_local fcontext_t tls_context;
-        return tls_context;
-    }
+    // 不能内联: 编译器会认为同一函数内线程局部变量的地址不变, 把取址提到循环之外或跨挂起点
+    // 缓存. 协程让出后可能在另一个线程恢复, 再用旧地址会跳到别的线程的调度器栈上.
+    static fcontext_t& GetTlsContext();
 
 private:
     fcontext_t ctx_;
