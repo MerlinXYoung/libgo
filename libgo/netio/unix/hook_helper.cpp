@@ -6,8 +6,10 @@
 namespace co {
 
 HookHelper& HookHelper::getInstance() {
-    static HookHelper obj;
-    return obj;
+    // 故意不析构: 进程退出时, 其他动态库的析构函数和仍在运行的线程还会调用close等
+    // hook函数, 若此时本对象已销毁, 会访问已释放的内存.
+    static HookHelper* obj = new HookHelper;
+    return *obj;
 }
 
 NonBlockingGuard::NonBlockingGuard(FdContextPtr const& fdCtx) : fdCtx_(fdCtx) {
