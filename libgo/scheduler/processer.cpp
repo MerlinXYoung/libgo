@@ -367,23 +367,24 @@ bool Processer::WakeupBySelf(IncursivePtr<Task> const &tkPtr, uint64_t id,
                              std::function<void()> const &functor) {
   Task *tk = tkPtr.get();
 
-  if (id != TaskRefSuspendId(tk))
+  // 用CAS抢占本次挂起的唤醒权, 失败者不加任何锁直接返回.
+  // 抢占成功后, 直到把tk放回runnableQueue_之前, 只有当前线程会访问tk的定时器字段.
+  uint64_t expected = id;
+  if (!TaskRefSuspendId(tk).compare_exchange_strong(expected, id + 1))
     return false;
-
-  std::unique_lock<TaskQueue::lock_t> lock(waitQueue_.LockRef());
-  if (id != TaskRefSuspendId(tk))
-    return false;
-  ++TaskRefSuspendId(tk);
 
   if (functor)
     functor();
 
+  // join_unschedule会等待正在执行的定时器回调, 而该回调也会走到本函数,
+  // 因此必须在获取队列锁之前调用, 否则与定时器线程形成ABBA死锁.
   if (tk->isInTimer_) {
     tk->isInTimer_ = false;
     tk->schedTimer_->join_unschedule(tk->suspendTimerId_);
     tk->schedTimer_ = nullptr;
   }
 
+  std::unique_lock<TaskQueue::lock_t> lock(waitQueue_.LockRef());
   bool ret = waitQueue_.eraseWithoutLock(tk, false, false);
   (void)ret;
   assert(ret);
