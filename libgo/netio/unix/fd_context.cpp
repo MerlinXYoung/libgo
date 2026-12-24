@@ -31,8 +31,7 @@ FdContext::FdContext(int fd, eFdType fdType, bool isNonBlocking, SocketAttribute
     sockAttr_ = sockAttr;
     isNonBlocking_ = isNonBlocking;
     tcpConnectTimeout_ = 0;
-    recvTimeout_ = 0;
-    sendTimeout_ = 0;
+    shared_ = std::make_shared<Shared>();
     DebugPrint(dbg_fd_ctx,
                "create FdContext(fd = %d, type = %s, isNonBlocking = %d, attr(%d,%d,%d)", fd,
                FdType2Str(fdType), (int)isNonBlocking, sockAttr_.domain_, sockAttr.type_,
@@ -63,34 +62,45 @@ void FdContext::OnSetNonBlocking(bool isNonBlocking) { isNonBlocking_ = isNonBlo
 //   tcpConnectTimeout_ = milliseconds;
 // }
 // int FdContext::GetTcpConnectTimeout() { return tcpConnectTimeout_; }
-long FdContext::GetSocketTimeoutMicroSeconds(int timeoutType) {
+int64_t FdContext::GetSocketTimeoutMicroSeconds(int timeoutType) {
     switch (timeoutType) {
         case SO_RCVTIMEO:
-            return recvTimeout_;
+            return shared_->recvTimeout_;
 
         case SO_SNDTIMEO:
-            return sendTimeout_;
+            return shared_->sendTimeout_;
     }
 
     return 0;
 }
-void FdContext::OnSetSocketTimeout(int timeoutType, int microseconds) {
+void FdContext::OnSetSocketTimeout(int timeoutType, int64_t microseconds) {
     switch (timeoutType) {
         case SO_RCVTIMEO:
-            recvTimeout_ = microseconds;
+            shared_->recvTimeout_ = microseconds;
             break;
 
         case SO_SNDTIMEO:
-            sendTimeout_ = microseconds;
+            shared_->sendTimeout_ = microseconds;
             break;
+    }
+}
+
+void FdContext::InheritOptions(FdContext& listener) {
+    shared_->recvOptions_ = listener.shared_->recvOptions_;
+    // 是否继承超时取决于协议族, 以内核的实际值为准
+    const int types[] = {SO_RCVTIMEO, SO_SNDTIMEO};
+    for (int type : types) {
+        struct timeval tv;
+        socklen_t len = sizeof(tv);
+        if (getsockopt_f(fd_, SOL_SOCKET, type, &tv, &len) == 0)
+            OnSetSocketTimeout(type, (int64_t)tv.tv_sec * 1000000 + tv.tv_usec);
     }
 }
 
 FdContextPtr FdContext::Clone(int newFd) {
     FdContextPtr ctx(new FdContext(newFd, fdType_, isNonBlocking_, sockAttr_));
     ctx->tcpConnectTimeout_ = tcpConnectTimeout_;
-    ctx->recvTimeout_ = recvTimeout_;
-    ctx->sendTimeout_ = sendTimeout_;
+    ctx->shared_ = shared_;
     return ctx;
 }
 

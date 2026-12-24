@@ -1,4 +1,5 @@
 #include "fcontext.h"
+#include "context.h"
 #include <memory>
 #include <string.h>
 
@@ -8,6 +9,16 @@
 
 namespace co
 {
+#if defined(LIBGO_SYS_Unix)
+    __attribute__((noinline)) fcontext_t& Context::GetTlsContext()
+    {
+        static thread_local fcontext_t tls_context;
+        // 防止编译器把本函数当作纯函数, 合并多次调用
+        asm volatile("");
+        return tls_context;
+    }
+#endif
+
     stack_malloc_fn_t& StackTraits::MallocFunc()
     {
         static stack_malloc_fn_t fn = &::std::malloc;

@@ -11,10 +11,19 @@ namespace co {
 
 ReactorElement::ReactorElement(int fd) : fd_(fd) {}
 
-void ReactorElement::OnClose() { Trigger(nullptr, POLLNVAL); }
+void ReactorElement::OnClose() {
+    {
+        // 与Add互斥: 此后加入的等待者不会再被唤醒, 必须拒绝
+        std::unique_lock<std::mutex> lock(mtx_);
+        closed_ = true;
+    }
+    Trigger(nullptr, POLLNVAL);
+}
 
 bool ReactorElement::Add(Reactor* reactor, short int pollEvent, Entry const& entry) {
     std::unique_lock<std::mutex> lock(mtx_);
+    if (closed_) return false;
+
     EntryList& entryList = SelectList(pollEvent);
     CheckExpire(entryList);
     entryList.push_back(entry);

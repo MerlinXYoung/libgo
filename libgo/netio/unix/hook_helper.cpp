@@ -65,9 +65,17 @@ void HookHelper::OnCloseRange(unsigned int first, unsigned int last) {
 
 void HookHelper::OnDup(int from, int to) {
     FdContextPtr ctx = GetFdContext(from);
-    if (!ctx) return;
+    if (!ctx) {
+        // from未被跟踪(如普通文件), to上若有残留的context则已失效
+        OnClose(to);
+        return;
+    }
 
     Insert(to, ctx->Clone(to));
+}
+
+void HookHelper::Restore(int fd, FdContextPtr const& closedCtx) {
+    if (closedCtx && !GetFdContext(fd)) Insert(fd, closedCtx->Clone(fd));
 }
 
 HookHelper::FdSlotPtr HookHelper::GetSlot(int fd) {
