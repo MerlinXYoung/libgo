@@ -65,13 +65,15 @@ jobs:
         env:
           ASAN_TARGETS: >-
             test_timer_race test_rutex_timeout test_exception_switch
-            test_new_task_starvation test_hook_blocking_io test_hook_exit_order
+            test_new_task_starvation test_move_semantics
+            test_hook_blocking_io test_hook_exit_order
       # detect_stack_use_after_return=0: ASan 的伪栈与协程栈切换不兼容.
       # detect_leaks=0: 调度器在进程退出时不回收, 会报告固定的泄漏.
       - name: Test
         run: >-
           tools/ci/run_tests.sh "$(dirname "$(find build -name timer_race.t)")"
-          timer_race rutex_timeout exception_switch new_task_starvation blocking_io exit_order
+          timer_race rutex_timeout exception_switch new_task_starvation move_semantics
+          blocking_io exit_order
         env:
           ASAN_OPTIONS: detect_stack_use_after_return=0:detect_leaks=0
 
