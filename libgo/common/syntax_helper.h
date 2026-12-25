@@ -1,4 +1,6 @@
 #pragma once
+#include <type_traits>
+#include <utility>
 #include "../scheduler/scheduler.h"
 
 namespace co
@@ -45,27 +47,33 @@ struct __go
         opt_.lineno_ = lineno;
     }
 
+    // 临时闭包一路移动到Task中; 具名对象按const&拷贝, 不改变调用者的对象, 也避免非const左值
+    // 匹配到函数对象自身的转发构造函数.
     template <typename Function>
-    ALWAYS_INLINE void operator-(Function const& f)
+    ALWAYS_INLINE void operator-(Function&& f)
     {
         if (!scheduler_) scheduler_ = Processer::GetCurrentScheduler();
         if (!scheduler_) scheduler_ = &Scheduler::getInstance();
-        scheduler_->CreateTask(f, opt_);
+        typedef typename std::remove_reference<Function>::type Callable;
+        typedef typename std::conditional<std::is_lvalue_reference<Function>::value,
+                                          Callable const&, Callable&&>::type Arg;
+        scheduler_->CreateTask(TaskF(static_cast<Arg>(f)), opt_);
     }
 
-    ALWAYS_INLINE __go& operator-(__go_option<opt_scheduler> const& opt)
+    // 选项按值传递: 使重载决议优先于上面的转发引用
+    ALWAYS_INLINE __go& operator-(__go_option<opt_scheduler> opt)
     {
         scheduler_ = opt.scheduler_;
         return *this;
     }
 
-    ALWAYS_INLINE __go& operator-(__go_option<opt_stack_size> const& opt)
+    ALWAYS_INLINE __go& operator-(__go_option<opt_stack_size> opt)
     {
         opt_.stack_size_ = opt.stack_size_;
         return *this;
     }
 
-    ALWAYS_INLINE __go& operator-(__go_option<opt_affinity> const& opt)
+    ALWAYS_INLINE __go& operator-(__go_option<opt_affinity> opt)
     {
         opt_.affinity_ = opt.affinity_;
         return *this;

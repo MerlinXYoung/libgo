@@ -260,6 +260,8 @@ classDiagram
 - **C++ 异常状态**：运行时按线程保存正在处理的异常链和未捕获计数（`__cxa_get_globals`）。每个 `Task` 各存一份（`context/eh_globals.h`），由调度器在 `SwapIn` 前后交换，因此可以在 `catch` 块中或栈展开期间挂起。Windows 尚未实现。回归 `test/gtest_unit/exception_switch.cpp`。
 - **调度公平性**：`co_yield` 的协程回到可运行队列末尾；每轮循环以及每 64 次切换取一次 `newQueue_`。原先只在可运行队列走空时才取，持续有协程被唤醒时，新建的和被偷来的协程得不到执行。回归 `test/gtest_unit/new_task_starvation.cpp`。
 - **使用方的编译选项**：Linux 上，在协程中访问 `errno` 的 C++ 代码必须以 `-D__const__=__unused__` 编译（本库自身也是如此）。否则编译器会在函数内缓存 `errno` 的地址，协程换线程恢复后读写的是旧线程的 `errno`；`pthread_self()` 同理。
+- **跨线程读取的计数**：队列长度、切换次数等由单一线程或在锁内修改、其他线程读取近似值的变量使用 `RelaxedAtomic`（`common/relaxed_atomic.h`），以“读出再写回”实现，不引入原子读改写的开销。
+- **移动语义**：`go` 的临时闭包一路移动到 `Task`；具名对象按 `const&` 拷贝。channel 的右值写入全程不拷贝，支持只能移动的类型；写入失败时参数保持不变。
 
 ### 3.3 协程生命周期时序图
 
@@ -693,7 +695,7 @@ flowchart LR
 | M-06 | `routine_sync/shared_mutex.h:121-134` | `try_lock_shared` 不检查 `write_wait`，与 `lock_shared` 的写优先检查不一致 | 读流量可绕过等待写者 → 写者饥饿，违背写优先承诺 | 已实测确认（`m06_try_lock_shared_writer_wait`：写者排队时 try_lock_shared()=1）；**已修复**（快速路径补 `write_wait` 与上溢保护，回归用例 `REVIEW/verify/m06.cpp`） |
 | M-07 | `defer/defer.h:34-40,47-49` | `operator=` 缺 `return *this`；析构回调无 try/catch；「最后 defer」单槽在嵌套销毁时悬空 | UB / terminate / 悬空指针 | 已实测确认（`m07_assign_return` 编译告警 defer.h:40 + `m07_defer` throw → terminate exit 134）；**已修复**（补 `return *this`、析构 `noexcept` 吞异常，回归用例 `REVIEW/verify/m07.cpp`；「最后 defer」嵌套销毁悬空仍为静态风险） |
 | M-08 | `debug/listener.h:97-103`, `debug/debugger.cpp:70` | 全局 `TaskListener*` 裸指针无同步/生命周期管理，回调在所有 scheduler 线程触发；`GetCurrentTaskDebugInfo()` 无 null 检查 | 数据竞争 / native 线程调用崩溃 | 静态分析 |
-| M-09 | `routine_sync/channel.h:58,161,234-243` | 无缓冲 channel 把**栈上** `ConditionVariable` 指针发布到 `pushWaiting_/popWaiting_`；任务被取消/调度器关闭时无清理 | 悬空指针 / UAF | 静态分析 / 待复现 |
+| M-09 | `routine_sync/channel.h` | 无缓冲 channel 的等待者共用 `pushWaiting_/popWaiting_` 判断结果：关闭与匹配并发时返回值错误；等待者超时后排队者无人接替；`close()` 只唤醒一个排队者，重复关闭崩溃（原文所述栈上指针悬空不成立，指针只在阻塞期间发布） | 数据丢失、协程永久挂起、崩溃 | **已修复**：每个等待者在自己的栈上记录结果（回归 `test/gtest_unit/move_semantics.cpp`） |
 | M-10 | `netio/unix/hook.cpp` | 多个等待者被同时唤醒，后到者读空后执行真实的阻塞调用 | 阻塞整个调度线程（原文所写“得到 EAGAIN”有误） | **已修复**：改为非阻塞尝试并重新等待（回归 `test/gtest_unit/hook/blocking_io.cpp`） |
 | M-11 | `scheduler/processer.cpp:308-327`, `routine_sync/timer.h:105-115` | 定时挂起被 IO 事件先唤醒后，旧 timer 回调用旧 `entry` 唤醒失败（代际校验），但 `isInTimer_/schedTimer_` 未清理、旧 timer 未撤销；lambda 捕获裸 `Task*` | 状态残留导致下次定时挂起走错误分支；Task 回收后 UAF 隐患 | 静态分析 / 待复现 |
 | M-12 | `scheduler/scheduler.h:16,128`, `scheduler.cpp:76`, `syntax_helper.h:32-37` | `opt_affinity` 存了从不读取；`processers_` 是无锁 deque，dispatcher push 与 AddTask 读并发；`stop_/lastActive_/active_/markTick_` 等跨线程标量用 volatile/普通而非 atomic | 亲和性功能失效；deque 数据竞争/损坏；形式 UB | 静态分析 / 待复现（deque 并发损坏） |

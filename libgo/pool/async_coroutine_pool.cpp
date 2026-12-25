@@ -46,10 +46,8 @@ void AsyncCoroutinePool::Start(int minThreadNumber, int maxThreadNumber)
 }
 void AsyncCoroutinePool::Go()
 {
-    // 用带超时的 pop 轮询停止标志, 而不是依赖 channel 的 close():
-    // libgo 的 Channel::close() 只唤醒一个挂起的 pop, 多余等待者的谓词
-    // (popWaiting_ == nullptr)会被 kClosedWaiting 永久置假, 于是 worker
-    // 协程永远退不出去(见 routine_sync/channel.h 的 impl_with_signal_close).
+    // 用带超时的 pop 轮询停止标志. 这是为了绕开旧版无缓冲 channel 的缺陷(close 只唤醒
+    // 一个挂起的 pop); 该缺陷已修复, 以后可以改为由 close() 通知 worker 退出.
     // 轮询间隔只影响「停止发现延迟」, 不影响取任务延迟: pop_for 在有任务时
     // 会立刻返回.
     const std::chrono::milliseconds kPollInterval(10);

@@ -24,6 +24,12 @@ public:
         return base_type::try_push(t);
     }
 
+    // 右值版本: 移动而不拷贝. 返回false时t保持不变.
+    bool TryPush(T && t) const
+    {
+        return base_type::try_push(std::move(t));
+    }
+
     bool TryPop(T & t) const
     {
         return base_type::try_pop(t);
@@ -40,9 +46,20 @@ public:
         return base_type::push_for(t, dur);
     }
 
+    template <typename Rep, typename Period>
+    bool TimedPush(T && t, std::chrono::duration<Rep, Period> dur) const
+    {
+        return base_type::push_for(std::move(t), dur);
+    }
+
     bool TimedPush(T const& t, FastSteadyClock::time_point deadline) const
     {
         return base_type::push_until(t, deadline);
+    }
+
+    bool TimedPush(T && t, FastSteadyClock::time_point deadline) const
+    {
+        return base_type::push_until(std::move(t), deadline);
     }
 
     template <typename Rep, typename Period>
