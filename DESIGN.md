@@ -88,7 +88,7 @@ flowchart TB
 
     subgraph BASE["底座"]
         FC["boost.context fcontext 汇编<br/>(vendored)"]
-        CLOCK["FastSteadyClock (RDTSC)<br/>spinlock / anys / TSQueue"]
+        CLOCK["FastSteadyClock<br/>spinlock / anys / TSQueue"]
     end
 
     UC --> GO
@@ -689,7 +689,7 @@ flowchart LR
 |---|---|---|---|---|
 | M-01 | `pool/async_coroutine_pool.h:67`, `async_coroutine_pool.cpp:14-28` | 无 `Stop()`，析构空实现，detached 调度线程/scheduler/points 从不回收 | 资源泄漏、无确定性停止 | 已确认（`m01_async_pool_no_stop`：API+运行时探针；无崩溃）；**已修复**（新增幂等 `Stop()`/`IsStopped()`，回归用例 `REVIEW/verify/m01.cpp`） |
 | M-02 | `pool/async_coroutine_pool.cpp:58-68` | `AddCallbackPoint` 先 `writePointsCount_++` 占位再 CAS 发布 `pointsCount_`，高 slot 可先发布，低 slot 未写入 → `Go()` 读到未初始化指针；`points_` 未初始化分配；无移除 API | 崩溃 / 未定义行为（并发注册时） | 静态分析（并发时序未实测） |
-| M-03 | `common/clock.h:25-76`, `scheduler.cpp:130` | `FastSteadyClock::ThreadRun()`（detach）与普通 `now()` 对 `fast_/cycle_/checkPoint_/switchIdx_` 无同步读写；RDTSC 未串行化、非 invariant | C++ 数据竞争；`cycle_` 撕裂 → `IsBlocking` 误判 → 无谓 steal/扩容 | 静态分析 / 待复现（TSan 可确证） |
+| M-03 | `common/clock.h` | x86_64 上 `FastSteadyClock` 以 RDTSC 加检查点推算时间，后台线程与 `now()` 无同步：读取线程被挂起超过 20ms 后检查点被改写，得到相差几百年的时间 | 休眠、`poll` 超时和定时器永远不触发，协程挂起（原文只提到 `IsBlocking` 误判） | **已修复**：所有平台直接使用 `std::chrono::steady_clock`，移除后台线程（回归 `test/gtest_unit/clock.cpp`） |
 | M-04 | `routine_sync/shared_mutex.h:235-236,309-310` | 阻塞路径 CAS 成功用 `memory_order_release`，缺 acquire；`try_lock*` 用 acquire 正确 → 不一致 | 弱内存序平台数据竞争/陈旧读 | Inconclusive（x86-TSO 不可判定，未写运行型 repro） |
 | M-05 | `common/spinlock.h:8-30`, `common/lock_free_ring_queue.h:61-68` | `BooleanFakeLock` 用普通 bool 做 test-and-set（非原子）；`LockFreeRingQueue::Push` 把 `write` 当 CAS expected（应为 `readable`），`notify` 判断被破坏；两者当前无使用点 | 潜伏缺陷，一旦被采用即破坏互斥/丢失唤醒 | 已实测确认（`m05_ring_queue`：8000 push 仅 7995 唯一值被 pop，丢 5）；**已修复**（`Push` 的 CAS expected 改用 `readable`、notify 改为判空→非空，回归用例 `REVIEW/verify/m05.cpp`；`BooleanFakeLock` 当前无使用点，未改动） |
 | M-06 | `routine_sync/shared_mutex.h:121-134` | `try_lock_shared` 不检查 `write_wait`，与 `lock_shared` 的写优先检查不一致 | 读流量可绕过等待写者 → 写者饥饿，违背写优先承诺 | 已实测确认（`m06_try_lock_shared_writer_wait`：写者排队时 try_lock_shared()=1）；**已修复**（快速路径补 `write_wait` 与上溢保护，回归用例 `REVIEW/verify/m06.cpp`） |
