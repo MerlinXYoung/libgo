@@ -257,6 +257,9 @@ classDiagram
 - **工作窃取**（`processer.cpp:238-294`）：`Steal(n)` 先偷 `newQueue_` 尾部，不足则锁住 `runnableQueue_` 用 `check_` 代际戳排除 `runningTask_/nextTask_` 后摘尾部；`StealAll()` 即 `Steal(0)`。dispatcher 每 1ms（`dispatcher_thread_cycle_us` 默认 1000µs）醒来收集活跃/阻塞表，把任务从重 P 迁给轻 P，并在全阻塞时扩容线程。
 - **引用计数**（`util.h:35-295`）：强引用 `reference_` + 弱引用 `weak_`，队列增删严格配平；`SuspendEntry` 用弱引用 + 代际 id，唤醒时 `weak.lock()` + `id == TaskRefSuspendId(tk)` 双校验（`processer.cpp:370-376`），保证「一次挂起只被唤醒一次」，且失效的 entry 是安全的。
 - **栈切换**：`jump_x86_64_sysv_elf_gas.S:38-95` 通过 `jmp *%r8` 间接跳转（非 call），两个汇编文件均无 `.cfi_*` 元数据 → C++ 异常不能跨越协程栈帧展开（原 H-05）。**本批次已修复**：`Task::Run()` 改为**无条件** try/catch，异常在协程栈内捕获后写入 `Task::eptr_`，由 `Processer::Process()` 在 done 分支、即调度器栈上 `rethrow_exception`，异常以原类型穿出 `Scheduler::Start()`，不再跨越 fcontext（回归 `REVIEW/verify/h05.cpp`，见 §3.3 时序图）。`finish` 入口在协程函数自然返回时会 `_exit` 整个进程，所以 `Task::Run()` 必须以 `StaticCoYield()` 结束（`task.cpp:73-74`）。
+- **C++ 异常状态**：运行时按线程保存正在处理的异常链和未捕获计数（`__cxa_get_globals`）。每个 `Task` 各存一份（`context/eh_globals.h`），由调度器在 `SwapIn` 前后交换，因此可以在 `catch` 块中或栈展开期间挂起。Windows 尚未实现。回归 `test/gtest_unit/exception_switch.cpp`。
+- **调度公平性**：`co_yield` 的协程回到可运行队列末尾；每轮循环以及每 64 次切换取一次 `newQueue_`。原先只在可运行队列走空时才取，持续有协程被唤醒时，新建的和被偷来的协程得不到执行。回归 `test/gtest_unit/new_task_starvation.cpp`。
+- **使用方的编译选项**：Linux 上，在协程中访问 `errno` 的 C++ 代码必须以 `-D__const__=__unused__` 编译（本库自身也是如此）。否则编译器会在函数内缓存 `errno` 的地址，协程换线程恢复后读写的是旧线程的 `errno`；`pthread_self()` 同理。
 
 ### 3.3 协程生命周期时序图
 

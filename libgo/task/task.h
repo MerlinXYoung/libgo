@@ -3,6 +3,7 @@
 #include "../common/config.h"
 #include "../common/ts_queue.h"
 #include "../context/context.h"
+#include "../context/eh_globals.h"
 #include "../debug/debugger.h"
 #include "../routine_sync/timer.h"
 
@@ -30,6 +31,7 @@ struct Task : public TSQueueHook,
   uint64_t id_;
   Processer *proc_ = nullptr;
   Context ctx_;
+  EhGlobals ehGlobals_;
   TaskF fn_;
   std::exception_ptr eptr_; // 保存exception的指针
   TaskAnys anys_;
@@ -46,7 +48,12 @@ struct Task : public TSQueueHook,
   Task(TaskF const &fn, std::size_t stack_size);
   ~Task();
 
-  ALWAYS_INLINE void SwapIn() { ctx_.SwapIn(); }
+  // 只在调度器栈上调用
+  ALWAYS_INLINE void SwapIn() {
+    ehGlobals_.Swap();
+    ctx_.SwapIn();
+    ehGlobals_.Swap();
+  }
   // ALWAYS_INLINE void SwapTo(Task* other)
   //{
   //    ctx_.SwapTo(other->ctx_);
