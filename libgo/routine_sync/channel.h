@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <deque>
 #include <exception>
 #include <iomanip>
@@ -443,25 +444,25 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
 
 // 仅计数
 template <typename QueueT>
-class ChannelImpl<nullptr_t, QueueT> : public ChannelImplWithSignal<nullptr_t> {
+class ChannelImpl<std::nullptr_t, QueueT> : public ChannelImplWithSignal<std::nullptr_t> {
   public:
-    using ChannelImplWithSignal<nullptr_t>::mtx_;
-    using ChannelImplWithSignal<nullptr_t>::pushCv_;
-    using ChannelImplWithSignal<nullptr_t>::popCv_;
-    using ChannelImplWithSignal<nullptr_t>::closed_;
-    using ChannelImplWithSignal<nullptr_t>::pushQ_;
-    using ChannelImplWithSignal<nullptr_t>::popQ_;
-    using ChannelImplWithSignal<nullptr_t>::popWaiting_;
-    using ChannelImplWithSignal<nullptr_t>::pushWaiting_;
-    using ChannelImplWithSignal<nullptr_t>::pop_impl_with_signal;
-    using ChannelImplWithSignal<nullptr_t>::push_impl_with_signal;
-    using ChannelImplWithSignal<nullptr_t>::id;
-    using ChannelImplWithSignal<nullptr_t>::impl_with_signal_close;
+    using ChannelImplWithSignal<std::nullptr_t>::mtx_;
+    using ChannelImplWithSignal<std::nullptr_t>::pushCv_;
+    using ChannelImplWithSignal<std::nullptr_t>::popCv_;
+    using ChannelImplWithSignal<std::nullptr_t>::closed_;
+    using ChannelImplWithSignal<std::nullptr_t>::pushQ_;
+    using ChannelImplWithSignal<std::nullptr_t>::popQ_;
+    using ChannelImplWithSignal<std::nullptr_t>::popWaiting_;
+    using ChannelImplWithSignal<std::nullptr_t>::pushWaiting_;
+    using ChannelImplWithSignal<std::nullptr_t>::pop_impl_with_signal;
+    using ChannelImplWithSignal<std::nullptr_t>::push_impl_with_signal;
+    using ChannelImplWithSignal<std::nullptr_t>::id;
+    using ChannelImplWithSignal<std::nullptr_t>::impl_with_signal_close;
 
     explicit ChannelImpl(std::size_t capacity = 0) : cap_(capacity), count_(0) {}
 
     template <typename _Clock, typename _Duration>
-    bool push(nullptr_t const &t, bool isWait,
+    bool push(std::nullptr_t const &t, bool isWait,
               const std::chrono::time_point<_Clock, _Duration> *abstime) {
         if (cap_) {
             return push_impl_with_cap(t, isWait, abstime);
@@ -471,7 +472,7 @@ class ChannelImpl<nullptr_t, QueueT> : public ChannelImplWithSignal<nullptr_t> {
     }
 
     template <typename _Clock, typename _Duration>
-    bool pop(nullptr_t &t, bool isWait, const std::chrono::time_point<_Clock, _Duration> *abstime) {
+    bool pop(std::nullptr_t &t, bool isWait, const std::chrono::time_point<_Clock, _Duration> *abstime) {
         if (cap_) {
             return pop_impl_with_cap(t, isWait, abstime);
         }
@@ -510,7 +511,7 @@ class ChannelImpl<nullptr_t, QueueT> : public ChannelImplWithSignal<nullptr_t> {
 
   private:
     template <typename _Clock, typename _Duration>
-    bool push_impl_with_cap(nullptr_t const &t, bool isWait,
+    bool push_impl_with_cap(std::nullptr_t const &t, bool isWait,
                             const std::chrono::time_point<_Clock, _Duration> *abstime) {
         std::unique_lock<Mutex> lock(mtx_);
 
@@ -559,7 +560,7 @@ class ChannelImpl<nullptr_t, QueueT> : public ChannelImplWithSignal<nullptr_t> {
     }
 
     template <typename _Clock, typename _Duration>
-    bool pop_impl_with_cap(nullptr_t &t, bool isWait,
+    bool pop_impl_with_cap(std::nullptr_t &t, bool isWait,
                            const std::chrono::time_point<_Clock, _Duration> *abstime) {
         std::unique_lock<Mutex> lock(mtx_);
 

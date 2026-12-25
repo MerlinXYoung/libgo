@@ -838,6 +838,22 @@ done
 2. ASan/TSan：ASan 跑 `h03`/`h05`/`h06`（须设 `ASAN_OPTIONS=detect_stack_use_after_return=0`，否则协程栈切换会被误报为 stack-use-after-return）；HEAD 正对照为 `config.cpp:132` stack-buffer-overflow 与 `channel.h:663` heap-use-after-free，修复树为 0 error。TSan 对 `h12_scheduler_lifecycle` 为 16 条既有告警（与修复前同集合），`m01` 因 fcontext 切换触发 DEADLYSIGNAL，属工具限制。
 3. 尚未运行时确证的项仍需单独 PoC：H-07 close→复用 fd 串唤醒（Inconclusive，前置条件已确认）、H-12 退出时的析构 UAF（部分确认：竞争已确认、UAF 未复现）；H-11 为 Windows-only，需 Windows 单独跑 Watch/stress 用例验证 `Interrupter::reset()`。
 
+### 10.3 CI
+
+`.github/workflows/ci.yml` 在 Linux x86_64 上对 `master` 的推送和所有 PR 运行：
+
+- **test**：以 xmake release 构建（gcc 与 clang），运行 `test/gtest_unit` 下的全部测试。新增的测试自动纳入；不能作为门禁的测试及原因列在 `tools/ci/run_tests.sh` 的 `skip_reason` 中。
+- **asan**：对近期修复的回归测试做内存检查。
+- **headers**：以 C++11 至 C++23 编译公共头文件。
+
+本地运行：
+
+```sh
+xmake f -P . -m release -y && xmake build -P . -g tests
+tools/ci/run_tests.sh build/xmake/linux/x86_64/release            # 全部
+REPEAT=20 tools/ci/run_tests.sh build/xmake/linux/x86_64/release blocking_io   # 排查偶发失败
+```
+
 ---
 
 ## 结语
