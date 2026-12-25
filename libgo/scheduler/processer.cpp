@@ -71,7 +71,13 @@ void Processer::Process() {
   FiberScopedGuard sg;
 #endif
 
+  // 持续有协程被唤醒时runnableQueue_不会变空, 需要主动取出新协程, 否则它们得不到执行
+  const int kAddNewInterval = 64;
+  int switchesSinceAddNew = 0;
+
   while (!scheduler_->IsStop()) {
+    if (!newQueue_.emptyUnsafe())
+      AddNewTasks();
     runnableQueue_.front(runningTask_);
 
     if (!runningTask_) {
@@ -93,6 +99,12 @@ void Processer::Process() {
 
     addNewQuota_ = 1;
     while (runningTask_ && !scheduler_->IsStop()) {
+      if (++switchesSinceAddNew >= kAddNewInterval) {
+        switchesSinceAddNew = 0;
+        if (!newQueue_.emptyUnsafe())
+          AddNewTasks();
+      }
+
       runningTask_->state_ = TaskState::runnable;
       runningTask_->proc_ = this;
 
@@ -116,6 +128,10 @@ void Processer::Process() {
         std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
         auto next = (Task *)runningTask_->next;
         if (next) {
+          // 让出的协程回到队尾, 与新加入的协程轮流执行. 若留在原位, 队尾不断有新协程加入时,
+          // 将永远轮不到它.
+          runnableQueue_.eraseWithoutLock(runningTask_, false, false);
+          runnableQueue_.pushWithoutLock(runningTask_, false);
           runningTask_ = next;
           runningTask_->check_ = runnableQueue_.check_;
           break;
