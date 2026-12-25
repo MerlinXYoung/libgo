@@ -37,18 +37,37 @@ class EhGlobals {
     };
     Data data_;
 
+    ALWAYS_INLINE static bool IsEmpty(Data const& d) {
+        return !d.caughtExceptions && !d.uncaughtExceptions
+#if defined(LIBGO_ARM_EHABI)
+               && !d.propagatingExceptions
+#endif
+            ;
+    }
+
   public:
-    // 与当前线程的状态交换. 只能在调度器栈上调用: 协程栈上的代码可能跨线程恢复,
-    // 编译器缓存的线程局部变量地址会失效.
-    ALWAYS_INLINE void Swap() {
-        Data* current = reinterpret_cast<Data*>(abi::__cxa_get_globals());
-        Data tmp = *current;
-        *current = data_;
-        data_ = tmp;
+    typedef Data* ThreadState;
+
+    // 当前线程的状态. 地址在线程的生命周期内不变, 调度线程只需取一次.
+    // 只能在调度器栈上使用: 协程可能换到另一个线程恢复.
+    static ThreadState Current() {
+        return reinterpret_cast<ThreadState>(abi::__cxa_get_globals());
+    }
+
+    // 与线程的状态交换. 绝大多数切换发生在没有处理异常的时候, 两边都为空, 此时只读不写:
+    // 每次都写入再读回会形成跨切换的数据依赖, 明显拖慢切换.
+    ALWAYS_INLINE void Swap(ThreadState current) {
+        if (UNLIKELY(!IsEmpty(*current) || !IsEmpty(data_))) {
+            Data tmp = *current;
+            *current = data_;
+            data_ = tmp;
+        }
     }
 #else
   public:
-    ALWAYS_INLINE void Swap() {}
+    typedef void* ThreadState;
+    static ThreadState Current() { return nullptr; }
+    ALWAYS_INLINE void Swap(ThreadState) {}
 #endif
 };
 

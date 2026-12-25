@@ -49,16 +49,19 @@ struct Task : public TSQueueHook,
   ~Task();
 
   // 只在调度器栈上调用
-  ALWAYS_INLINE void SwapIn() {
-    ehGlobals_.Swap();
-    ctx_.SwapIn();
-    ehGlobals_.Swap();
+  ALWAYS_INLINE void SwapIn(SchedulerContext &scheduler,
+                            EhGlobals::ThreadState eh) {
+    ehGlobals_.Swap(eh);
+    ctx_.SwapIn(scheduler);
+    ehGlobals_.Swap(eh);
   }
   // ALWAYS_INLINE void SwapTo(Task* other)
   //{
   //    ctx_.SwapTo(other->ctx_);
   //}
-  ALWAYS_INLINE void SwapOut() { ctx_.SwapOut(); }
+  ALWAYS_INLINE void SwapOut(SchedulerContext &scheduler) {
+    ctx_.SwapOut(scheduler);
+  }
 
   const char *DebugInfo();
 

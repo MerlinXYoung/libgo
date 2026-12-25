@@ -7,6 +7,11 @@
 #else
 namespace co {
 
+// 调度器一侧的上下文, 由Processer持有.
+// 不能存放在线程局部变量中: 协程让出后可能在另一个线程恢复, 而编译器会认为同一函数内
+// 线程局部变量的地址不变, 使用缓存的旧地址会跳到别的线程的调度器栈上.
+typedef fcontext_t SchedulerContext;
+
 class Context
 {
 public:
@@ -34,9 +39,9 @@ public:
         }
     }
 
-    ALWAYS_INLINE void SwapIn()
+    ALWAYS_INLINE void SwapIn(SchedulerContext & scheduler)
     {
-        libgo_jump_fcontext(&GetTlsContext(), ctx_, vp_);
+        libgo_jump_fcontext(&scheduler, ctx_, vp_);
     }
 
     ALWAYS_INLINE void SwapTo(Context & other)
@@ -44,14 +49,10 @@ public:
         libgo_jump_fcontext(&ctx_, other.ctx_, other.vp_);
     }
 
-    ALWAYS_INLINE void SwapOut()
+    ALWAYS_INLINE void SwapOut(SchedulerContext & scheduler)
     {
-        libgo_jump_fcontext(&ctx_, GetTlsContext(), 0);
+        libgo_jump_fcontext(&ctx_, scheduler, 0);
     }
-
-    // 不能内联: 编译器会认为同一函数内线程局部变量的地址不变, 把取址提到循环之外或跨挂起点
-    // 缓存. 协程让出后可能在另一个线程恢复, 再用旧地址会跳到别的线程的调度器栈上.
-    static fcontext_t& GetTlsContext();
 
 private:
     fcontext_t ctx_;

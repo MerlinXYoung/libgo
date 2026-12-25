@@ -94,6 +94,35 @@ TEST(TSQueue, PushPopOne) {
     EXPECT_TRUE(q.empty());
 }
 
+// 移到队尾后, 正反两个方向的链接和元素数量都要正确
+TEST(TSQueue, MoveToBack) {
+    TSQueue<QueueElem> q;
+    QueueElem elems[4] = {QueueElem(0), QueueElem(1), QueueElem(2), QueueElem(3)};
+    for (auto& e : elems) q.push(&e);
+
+    auto check = [&](std::vector<uint32_t> const& expect) {
+        std::vector<uint32_t> forward, backward;
+        for (TSQueueHook* p = q.head_->next; p; p = p->next)
+            forward.push_back(static_cast<QueueElem*>(p)->id_);
+        for (TSQueueHook* p = q.tail_; p != q.head_; p = p->prev)
+            backward.insert(backward.begin(), static_cast<QueueElem*>(p)->id_);
+        EXPECT_EQ(expect, forward);
+        EXPECT_EQ(expect, backward);
+        EXPECT_EQ(expect.size(), q.size());
+    };
+
+    q.moveToBackWithoutLock(&elems[0]);  // 队首
+    check({1, 2, 3, 0});
+    q.moveToBackWithoutLock(&elems[2]);  // 中间
+    check({1, 3, 0, 2});
+    q.moveToBackWithoutLock(&elems[2]);  // 已在队尾
+    check({1, 3, 0, 2});
+    q.moveToBackWithoutLock(&elems[0]);  // 倒数第二个
+    check({1, 3, 2, 0});
+
+    while (q.pop()) {}
+}
+
 TEST(TSQueue, PushPopMulti) {
     TSQueue<QueueElem> q; 
 

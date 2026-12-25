@@ -25,6 +25,9 @@ namespace co {
         }
     };
 
+    // Windows的调度器上下文保存在FiberScopedGuard中, 此处仅为统一接口
+    struct SchedulerContext {};
+
     class Context
     {
     public:
@@ -46,12 +49,12 @@ namespace co {
             DeleteFiber(ctx_);
         }
 
-        ALWAYS_INLINE void SwapIn()
+        ALWAYS_INLINE void SwapIn(SchedulerContext &)
         {
             SwitchToFiber(ctx_);
         }
 
-        ALWAYS_INLINE void SwapOut()
+        ALWAYS_INLINE void SwapOut(SchedulerContext &)
         {
             SwitchToFiber(FiberScopedGuard::GetTlsContext());
         }

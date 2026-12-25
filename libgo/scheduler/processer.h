@@ -42,6 +42,9 @@ class Processer {
     int64_t markTick_ = 0;
     uint64_t markSwitch_ = 0;
 
+    // 协程切出时返回的位置
+    SchedulerContext schedulerContext_{};
+
     // 协程调度次数, 仅由本线程修改, 调度线程读取
     RelaxedAtomic<uint64_t> switchCount_;
 
@@ -63,6 +66,7 @@ class Processer {
   public:
     ALWAYS_INLINE int Id() const noexcept { return id_; }
 
+    // 不能内联, 原因见SchedulerContext
     static Processer *&GetCurrentProcesser();
 
     static Scheduler *GetCurrentScheduler();
@@ -169,7 +173,7 @@ ALWAYS_INLINE void Processer::StaticCoYield() {
 }
 
 ALWAYS_INLINE void Processer::CoYield() {
-    Task *tk = GetCurrentTask();
+    Task *tk = runningTask_;
     assert(tk);
 
     ++tk->yieldCount_;
@@ -177,10 +181,16 @@ ALWAYS_INLINE void Processer::CoYield() {
 #if ENABLE_DEBUGGER
     DebugPrint(dbg_yield, "yield task(%s) state = %s", tk->DebugInfo(),
                GetTaskStateName(tk->state_));
-    if (Listener::GetTaskListener()) Listener::GetTaskListener()->onSwapOut(tk->id_);
+    if (Listener::GetTaskListener()) {
+        Listener::GetTaskListener()->onSwapOut(tk->id_);
+        // 回调可能切换协程并换到另一个线程恢复, 需要重新取当前的Processer
+        tk->SwapOut(GetCurrentProcesser()->schedulerContext_);
+        return;
+    }
 #endif
 
-    tk->SwapOut();
+    // 切出之后可能在另一个线程恢复, 不能再使用this
+    tk->SwapOut(schedulerContext_);
 }
 
 }  // namespace co
