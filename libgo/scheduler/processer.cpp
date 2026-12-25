@@ -14,8 +14,15 @@ Processer::Processer(Scheduler *scheduler, int id)
   waitQueue_.setLock(&runnableQueue_.LockRef());
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 Processer *&Processer::GetCurrentProcesser() {
   static thread_local Processer *proc = nullptr;
+#if defined(__GNUC__)
+  // 防止编译器把本函数当作纯函数而合并多次调用
+  asm volatile("");
+#endif
   return proc;
 }
 
@@ -71,6 +78,8 @@ void Processer::Process() {
   FiberScopedGuard sg;
 #endif
 
+  const EhGlobals::ThreadState eh = EhGlobals::Current();
+
   // 持续有协程被唤醒时runnableQueue_不会变空, 需要主动取出新协程, 否则它们得不到执行
   const int kAddNewInterval = 64;
   int switchesSinceAddNew = 0;
@@ -116,7 +125,7 @@ void Processer::Process() {
 
       ++switchCount_;
 
-      runningTask_->SwapIn();
+      runningTask_->SwapIn(schedulerContext_, eh);
 
 #if ENABLE_DEBUGGER
       DebugPrint(dbg_switch, "leave task(%s) state=%d",
@@ -130,8 +139,7 @@ void Processer::Process() {
         if (next) {
           // 让出的协程回到队尾, 与新加入的协程轮流执行. 若留在原位, 队尾不断有新协程加入时,
           // 将永远轮不到它.
-          runnableQueue_.eraseWithoutLock(runningTask_, false, false);
-          runnableQueue_.pushWithoutLock(runningTask_, false);
+          runnableQueue_.moveToBackWithoutLock(runningTask_);
           runningTask_ = next;
           runningTask_->check_ = runnableQueue_.check_;
           break;

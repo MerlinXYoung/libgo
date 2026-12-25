@@ -432,6 +432,20 @@ public:
     return count_;
   }
 
+  // 把队列中的元素移到末尾. 相当于erase后再push, 但元素数量和引用计数都不变.
+  ALWAYS_INLINE void moveToBackWithoutLock(T *element) {
+    TSQueueHook *hook = static_cast<TSQueueHook *>(element);
+    assert(hook->check_ == check_);
+    assert(hook->prev != nullptr);
+    if (hook == tail_)
+      return;
+    hook->prev->next = hook->next;
+    hook->next->prev = hook->prev;
+    hook->prev = hook->next = nullptr;
+    tail_->link(hook);
+    tail_ = hook;
+  }
+
   ALWAYS_INLINE size_t push(T *element) {
     LockGuard lock(*lock_);
     return pushWithoutLock(element);

@@ -18,24 +18,25 @@ struct Bench : public Timer { Bench() : val(0) {} virtual ~Bench() { stop(); } v
 const int cSwitch = 100000000;
 
 co::Task *gTask = nullptr;
+co::SchedulerContext gScheduler{};
 
 void foo() {
     {
         Bench b;
         b.add(cSwitch);
         for (int j = 0; j < cSwitch; ++j) {
-            gTask->SwapOut();
+            gTask->SwapOut(gScheduler);
         }
         gTask->state_ = co::TaskState::done;
     }
-    gTask->SwapOut();
+    gTask->SwapOut(gScheduler);
 }
 
 int main()
 {
     gTask = new co::Task(&foo, 128 * 1024);
     while (gTask->state_ != co::TaskState::done) {
-        gTask->SwapIn();
+        gTask->SwapIn(gScheduler, co::EhGlobals::Current());
     }
     printf("Done\n");
 }
