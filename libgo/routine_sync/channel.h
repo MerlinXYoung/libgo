@@ -4,6 +4,7 @@
 #include <exception>
 #include <iomanip>
 #include <type_traits>
+#include <utility>
 
 #include "condition_variable.h"
 #include "timer.h"
@@ -16,6 +17,10 @@ class ChannelImpl;
 template <typename T, typename QueueT = std::deque<T>>
 class Channel;
 
+// 无缓冲channel: push和pop直接交接数据.
+// 同一时刻最多各有一个push和pop在等待匹配(pushWaiter_/popWaiter_), 其余的在pushCv_/popCv_上
+// 排队. 每个等待者用自己栈上的状态记录结果, 由匹配方或close在mtx_内写入: 等待者醒来之前,
+// 后继的等待者可能已经占用了它原来的位置.
 template <typename T>
 class ChannelImplWithSignal : public DebuggerId<ChannelImplWithSignal<int>> {
   public:
@@ -23,23 +28,12 @@ class ChannelImplWithSignal : public DebuggerId<ChannelImplWithSignal<int>> {
     bool pop_impl_with_signal_noqueued(T &t, bool isWait,
                                        const std::chrono::time_point<_Clock, _Duration> *abstime,
                                        std::unique_lock<Mutex> &lock) {
-        RS_DBG(dbg_channel,
-               "channel=%ld | %s | ptr(t)=0x%p | isWait=%d | abstime=%d | "
-               "closed=%d | popWaiting_=%p | pushWaiting_=%p",
-               id(), __func__, (void *)&t, isWait, !!abstime, closed_, (void *)popWaiting_,
-               (void *)pushWaiting_);
-
-        if (pushWaiting_ &&
-            pushWaiting_ !=
-                (ConditionVariable *)kClosedWaiting) {  // 有push协程在等待, 读出来 & 清理
-            t = *pushQ_;
-            pushQ_ = nullptr;
+        if (pushWaiter_) {  // 有push协程在等待, 读出来 & 清理
+            pushWaiter_->transfer(t, pushWaiter_->value);
+            Finish(pushWaiter_, kMatched, lock);
 
             RS_DBG(dbg_channel, "channel=%ld | %s | match pop success | notify peer", id(),
                    __func__);
-
-            pushWaiting_->fast_notify_all(lock);
-            pushWaiting_ = nullptr;
 
             pushCv_.notify_one();
             popCv_.notify_one();
@@ -56,29 +50,28 @@ class ChannelImplWithSignal : public DebuggerId<ChannelImplWithSignal<int>> {
 
         // 开始等待
         T temp;
-        ConditionVariable waiting;
-
-        popQ_ = &temp;
-        popWaiting_ = &waiting;
+        PopWaiter self;
+        self.slot = &temp;
+        popWaiter_ = &self;
 
         RS_DBG(dbg_channel, "channel=%ld | %s | begin wait matched", id(), __func__);
 
-        (void)waiting.wait_until_p(lock, abstime, [&] { return popWaiting_ != &waiting; });
-        bool changed = (popWaiting_ != &waiting);
-        bool ok = changed && popWaiting_ != (ConditionVariable *)kClosedWaiting;
+        (void)self.cv.wait_until_p(lock, abstime, [&] { return self.state != kWaiting; });
 
-        RS_DBG(dbg_channel, "channel=%ld | %s | waked | closed=%d | changed=%d | ok=%d", id(),
-               __func__, closed_, changed, ok);
+        RS_DBG(dbg_channel, "channel=%ld | %s | waked | state=%d", id(), __func__,
+               (int)self.state);
 
-        if (ok) {
-            // 成功
-            t = std::move(temp);  // 对外部T的写操作放到本线程来做, 降低使用难度
-        } else if (!changed) {
-            // 超时，清理
-            popQ_ = nullptr;
-            popWaiting_ = nullptr;
+        if (self.state == kWaiting) {
+            // 超时，清理, 并让下一个排队者接替
+            popWaiter_ = nullptr;
+            popCv_.notify_one();
+            return false;
         }
-        return ok;
+
+        if (self.state == kClosed) return false;
+
+        t = std::move(temp);  // 对外部T的写操作放到本线程来做, 降低使用难度
+        return true;
     }
 
     template <typename _Clock, typename _Duration>
@@ -88,62 +81,32 @@ class ChannelImplWithSignal : public DebuggerId<ChannelImplWithSignal<int>> {
 
         RS_DBG(dbg_channel,
                "channel=%ld | %s | ptr(t)=0x%p | isWait=%d | abstime=%d | "
-               "closed=%d | popWaiting_=%p | pushWaiting_=%p",
-               id(), __func__, (void *)&t, isWait, !!abstime, closed_, (void *)popWaiting_,
-               (void *)pushWaiting_);
+               "closed=%d | popWaiter_=%p | pushWaiter_=%p",
+               id(), __func__, (void *)&t, isWait, !!abstime, closed_, (void *)popWaiter_,
+               (void *)pushWaiter_);
 
-        if (closed_) return false;
+        if (!WaitTurn(popCv_, popWaiter_, isWait, abstime, lock)) return false;
 
-        if (!popWaiting_) {
+        try {
             return pop_impl_with_signal_noqueued(t, isWait, abstime, lock);
+        } catch (...) {
+            // T的构造或赋值抛异常: 把轮到自己的机会转交给下一个排队者
+            popCv_.notify_one();
+            throw;
         }
-
-        if (!isWait) {
-            RS_DBG(dbg_channel, "channel=%ld | %s | pop contended && not wait | return false", id(),
-                   __func__);
-            return false;
-        }
-
-        // 有其他pop在等待, 进pop队列
-        RS_DBG(dbg_channel, "channel=%ld | %s | begin wait at pop queued", id(), __func__);
-
-        auto p = [this] { return !popWaiting_; };
-        while (!p()) {
-            if (popCv_.wait_until_impl(lock, abstime) == std::cv_status::timeout) {
-                RS_DBG(dbg_channel, "channel=%ld | %s | waked | pop busy | timeout", id(),
-                       __func__);
-                return false;
-            }
-        }
-
-        RS_DBG(dbg_channel, "channel=%ld | %s | waked | closed=%d | pop idle", id(), __func__,
-               closed_);
-
-        if (closed_) return false;
-
-        return pop_impl_with_signal_noqueued(t, isWait, abstime, lock);
     }
 
-    template <typename _Clock, typename _Duration>
-    bool push_impl_with_signal_noqueued(T const &t, bool isWait,
+    // U为T const&(拷贝)或T(移动). 仅在成功时才会从t移走数据.
+    template <typename U, typename _Clock, typename _Duration>
+    bool push_impl_with_signal_noqueued(U &&t, bool isWait,
                                         const std::chrono::time_point<_Clock, _Duration> *abstime,
                                         std::unique_lock<Mutex> &lock) {
-        RS_DBG(dbg_channel,
-               "channel=%ld | %s | ptr(t)=0x%p | isWait=%d | abstime=%d | "
-               "closed=%d | popWaiting_=%p | pushWaiting_=%p",
-               id(), __func__, (void *)&t, isWait, !!abstime, closed_, (void *)popWaiting_,
-               (void *)pushWaiting_);
-
-        if (popWaiting_ &&
-            popWaiting_ != (ConditionVariable *)kClosedWaiting) {  // 有pop协程在等待, 写入 & 清理
-            *popQ_ = t;
-            popQ_ = nullptr;
+        if (popWaiter_) {  // 有pop协程在等待, 写入 & 清理
+            *popWaiter_->slot = std::forward<U>(t);
+            Finish(popWaiter_, kMatched, lock);
 
             RS_DBG(dbg_channel, "channel=%ld | %s | match push success | notify peer", id(),
                    __func__);
-
-            popWaiting_->fast_notify_all(lock);
-            popWaiting_ = nullptr;
 
             pushCv_.notify_one();
             popCv_.notify_one();
@@ -159,110 +122,112 @@ class ChannelImplWithSignal : public DebuggerId<ChannelImplWithSignal<int>> {
         }
 
         // 开始等待
-        ConditionVariable waiting;
-
-        pushQ_ = &t;
-        pushWaiting_ = &waiting;
+        PushWaiter self;
+        self.value = &t;
+        self.transfer = &Transfer<U>;
+        pushWaiter_ = &self;
 
         RS_DBG(dbg_channel, "channel=%ld | %s | begin wait matched", id(), __func__);
 
-        (void)waiting.wait_until_p(lock, abstime, [&] { return pushWaiting_ != &waiting; });
-        bool changed = (pushWaiting_ != &waiting);
-        bool ok = changed && pushWaiting_ != (ConditionVariable *)kClosedWaiting;
+        (void)self.cv.wait_until_p(lock, abstime, [&] { return self.state != kWaiting; });
 
-        RS_DBG(dbg_channel, "channel=%ld | %s | waked | closed=%d | changed=%d | ok=%d", id(),
-               __func__, closed_, changed, ok);
+        RS_DBG(dbg_channel, "channel=%ld | %s | waked | state=%d", id(), __func__,
+               (int)self.state);
 
-        if (ok) {
-            // 成功
-        } else if (!changed) {
-            // 超时，清理
-            pushQ_ = nullptr;
-            pushWaiting_ = nullptr;
+        if (self.state == kWaiting) {
+            // 超时，清理, 并让下一个排队者接替
+            pushWaiter_ = nullptr;
+            pushCv_.notify_one();
         }
 
-        return ok;
+        return self.state == kMatched;
     }
 
-    template <typename _Clock, typename _Duration>
-    bool push_impl_with_signal(T const &t, bool isWait,
+    template <typename U, typename _Clock, typename _Duration>
+    bool push_impl_with_signal(U &&t, bool isWait,
                                const std::chrono::time_point<_Clock, _Duration> *abstime) {
         std::unique_lock<Mutex> lock(mtx_);
 
         RS_DBG(dbg_channel,
                "channel=%ld | %s | ptr(t)=0x%p | isWait=%d | abstime=%d | "
-               "closed=%d | popWaiting_=%p | pushWaiting_=%p",
-               id(), __func__, (void *)&t, isWait, !!abstime, closed_, (void *)popWaiting_,
-               (void *)pushWaiting_);
+               "closed=%d | popWaiter_=%p | pushWaiter_=%p",
+               id(), __func__, (void *)&t, isWait, !!abstime, closed_, (void *)popWaiter_,
+               (void *)pushWaiter_);
 
-        if (!pushQ_) {
-            return push_impl_with_signal_noqueued(t, isWait, abstime, lock);
+        if (!WaitTurn(pushCv_, pushWaiter_, isWait, abstime, lock)) return false;
+
+        try {
+            return push_impl_with_signal_noqueued(std::forward<U>(t), isWait, abstime, lock);
+        } catch (...) {
+            pushCv_.notify_one();
+            throw;
         }
+    }
 
-        if (closed_) return false;
+    // 可以重复调用
+    void impl_with_signal_close(std::unique_lock<Mutex> &lock) {
+        if (pushWaiter_) Finish(pushWaiter_, kClosed, lock);
+        if (popWaiter_) Finish(popWaiter_, kClosed, lock);
+    }
 
-        if (!isWait) {
-            RS_DBG(dbg_channel, "channel=%ld | %s | push contended && not wait | return false",
-                   id(), __func__);
-            return false;
-        }
+  private:
+    enum WaitState {
+        kWaiting,
+        kMatched,
+        kClosed,
+    };
 
-        // 有其他push在等待, 进push队列
-        RS_DBG(dbg_channel, "channel=%ld | %s | begin wait at push queued", id(), __func__);
+    struct PushWaiter {
+        T const *value = nullptr;
+        // 由push方决定以拷贝还是移动的方式交出数据, 使只能移动的类型不会实例化拷贝
+        void (*transfer)(T &, T const *) = nullptr;
+        ConditionVariable cv;
+        WaitState state = kWaiting;
+    };
 
-        auto p = [this] { return !pushQ_; };
-        while (!p()) {
-            if (pushCv_.wait_until_impl(lock, abstime) == std::cv_status::timeout) {
-                RS_DBG(dbg_channel, "channel=%ld | %s | waked | push busy | timeout", id(),
-                       __func__);
+    struct PopWaiter {
+        T *slot = nullptr;
+        ConditionVariable cv;
+        WaitState state = kWaiting;
+    };
+
+    template <typename U>
+    static void Transfer(T &dst, T const *src) {
+        dst = static_cast<U &&>(*const_cast<T *>(src));
+    }
+
+    // 写入结果并唤醒等待者. 等待者重新取得锁之后才会返回, 因此持锁期间waiter一直有效.
+    template <typename Waiter>
+    static void Finish(Waiter *&waiter, WaitState state, std::unique_lock<Mutex> &lock) {
+        Waiter *w = waiter;
+        waiter = nullptr;
+        w->state = state;
+        w->cv.fast_notify_all(lock);
+    }
+
+    // 排队, 直到可以成为等待匹配的一方. 返回false表示超时、不等待或已关闭.
+    template <typename Waiter, typename _Clock, typename _Duration>
+    bool WaitTurn(ConditionVariable &cv, Waiter *const &waiter, bool isWait,
+                  const std::chrono::time_point<_Clock, _Duration> *abstime,
+                  std::unique_lock<Mutex> &lock) {
+        while (waiter && !closed_) {
+            if (!isWait || cv.wait_until_impl(lock, abstime) == std::cv_status::timeout) {
+                RS_DBG(dbg_channel, "channel=%ld | %s | contended | isWait=%d | return false",
+                       id(), __func__, isWait);
                 return false;
             }
         }
-
-        RS_DBG(dbg_channel, "channel=%ld | %s | waked | closed=%d | push idle", id(), __func__,
-               closed_);
-
-        if (closed_) return false;
-
-        return push_impl_with_signal_noqueued(t, isWait, abstime, lock);
+        return !closed_;
     }
 
-    void impl_with_signal_close(std::unique_lock<Mutex> &lock) {
-        long push_wakeup = 0;
-        long pop_wakeup = 0;
-        pushQ_ = nullptr;
-        popQ_ = nullptr;
-        if (pushWaiting_) {
-            pushWaiting_->fast_notify_all(lock);
-            pushWaiting_ = (ConditionVariable *)kClosedWaiting;
-            push_wakeup = 1;
-        }
-        if (popWaiting_) {
-            popWaiting_->fast_notify_all(lock);
-            popWaiting_ = (ConditionVariable *)kClosedWaiting;
-            pop_wakeup = 1;
-        }
-
-        (void)push_wakeup;
-        (void)pop_wakeup;
-        RS_DBG(dbg_channel,
-               "channel(...)=%ld | %s | no-cap branch | push-wakeup=%ld | "
-               "pop-wakeup=%ld",
-               id(), __func__, push_wakeup, pop_wakeup);
-    }
+    PushWaiter *pushWaiter_{nullptr};
+    PopWaiter *popWaiter_{nullptr};
 
   protected:
     mutable Mutex mtx_;
     ConditionVariable pushCv_;
     ConditionVariable popCv_;
     bool closed_{false};
-
-    T const *pushQ_{nullptr};
-    T *popQ_{nullptr};
-    ConditionVariable *pushWaiting_{nullptr};
-    ConditionVariable *popWaiting_{nullptr};
-
-    static const std::size_t kClosedWaiting = (std::size_t)-1;
 };
 
 template <typename T, typename QueueT>
@@ -272,10 +237,6 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
     using ChannelImplWithSignal<T>::pushCv_;
     using ChannelImplWithSignal<T>::popCv_;
     using ChannelImplWithSignal<T>::closed_;
-    using ChannelImplWithSignal<T>::pushQ_;
-    using ChannelImplWithSignal<T>::popQ_;
-    using ChannelImplWithSignal<T>::popWaiting_;
-    using ChannelImplWithSignal<T>::pushWaiting_;
     using ChannelImplWithSignal<T>::pop_impl_with_signal;
     using ChannelImplWithSignal<T>::push_impl_with_signal;
     using ChannelImplWithSignal<T>::id;
@@ -283,13 +244,14 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
 
     explicit ChannelImpl(std::size_t capacity = 0) : cap_(capacity) {}
 
-    template <typename _Clock, typename _Duration>
-    bool push(T const &t, bool isWait, const std::chrono::time_point<_Clock, _Duration> *abstime) {
+    // U为T const&(拷贝)或T(移动). 失败时t保持不变.
+    template <typename U, typename _Clock, typename _Duration>
+    bool push(U &&t, bool isWait, const std::chrono::time_point<_Clock, _Duration> *abstime) {
         if (cap_) {
-            return push_impl_with_cap(t, isWait, abstime);
+            return push_impl_with_cap(std::forward<U>(t), isWait, abstime);
         }
 
-        return push_impl_with_signal(t, isWait, abstime);
+        return push_impl_with_signal(std::forward<U>(t), isWait, abstime);
     }
 
     template <typename _Clock, typename _Duration>
@@ -331,8 +293,8 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
     }
 
   private:
-    template <typename _Clock, typename _Duration>
-    bool push_impl_with_cap(T const &t, bool isWait,
+    template <typename U, typename _Clock, typename _Duration>
+    bool push_impl_with_cap(U &&t, bool isWait,
                             const std::chrono::time_point<_Clock, _Duration> *abstime) {
         std::unique_lock<Mutex> lock(mtx_);
 
@@ -344,7 +306,7 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
         if (closed_) return false;
 
         if (q_.size() < cap_) {
-            q_.push_back(t);
+            q_.push_back(std::forward<U>(t));
             popCv_.notify_one();
 
             RS_DBG(dbg_channel, "channel(queue)=%ld | %s | ptr(t)=0x%p | push success | notify",
@@ -372,7 +334,7 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
 
         if (closed_) return false;
 
-        q_.push_back(t);
+        q_.push_back(std::forward<U>(t));
         popCv_.notify_one();
 
         RS_DBG(dbg_channel,
@@ -394,7 +356,7 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
                id(), __func__, (void *)&t, isWait, !!abstime, closed_, cap_, q_.size());
 
         if (!q_.empty()) {
-            t = q_.front();
+            t = std::move(q_.front());
             q_.pop_front();
             pushCv_.notify_one();
 
@@ -425,7 +387,7 @@ class ChannelImpl : public ChannelImplWithSignal<T> {
 
         if (q_.empty()) return false;
 
-        t = q_.front();
+        t = std::move(q_.front());
         q_.pop_front();
         pushCv_.notify_one();
 
@@ -450,10 +412,6 @@ class ChannelImpl<std::nullptr_t, QueueT> : public ChannelImplWithSignal<std::nu
     using ChannelImplWithSignal<std::nullptr_t>::pushCv_;
     using ChannelImplWithSignal<std::nullptr_t>::popCv_;
     using ChannelImplWithSignal<std::nullptr_t>::closed_;
-    using ChannelImplWithSignal<std::nullptr_t>::pushQ_;
-    using ChannelImplWithSignal<std::nullptr_t>::popQ_;
-    using ChannelImplWithSignal<std::nullptr_t>::popWaiting_;
-    using ChannelImplWithSignal<std::nullptr_t>::pushWaiting_;
     using ChannelImplWithSignal<std::nullptr_t>::pop_impl_with_signal;
     using ChannelImplWithSignal<std::nullptr_t>::push_impl_with_signal;
     using ChannelImplWithSignal<std::nullptr_t>::id;
@@ -629,6 +587,14 @@ class Channel {
         return *this;
     }
 
+    Channel const &operator<<(T &&t) const {
+        if (!impl_->push(std::move(t), true, RoutineSyncTimer::null_tp()) &&
+            throw_ex_if_operator_failed_) {
+            throw std::runtime_error("channel operator<<(T) error");
+        }
+        return *this;
+    }
+
     template <typename U>
     typename std::enable_if<!std::is_same<U, std::nullptr_t>::value && std::is_same<U, T>::value,
                             Channel const &>::type
@@ -649,6 +615,9 @@ class Channel {
 
     bool push(T const &t) const { return impl_->push(t, true, RoutineSyncTimer::null_tp()); }
 
+    // 右值版本: 移动而不拷贝. 返回false时t保持不变.
+    bool push(T &&t) const { return impl_->push(std::move(t), true, RoutineSyncTimer::null_tp()); }
+
     template <typename U>
     typename std::enable_if<!std::is_same<U, std::nullptr_t>::value && std::is_same<U, T>::value,
                             bool>::type
@@ -662,6 +631,10 @@ class Channel {
     }
 
     bool try_push(T const &t) const { return impl_->push(t, false, RoutineSyncTimer::null_tp()); }
+
+    bool try_push(T &&t) const {
+        return impl_->push(std::move(t), false, RoutineSyncTimer::null_tp());
+    }
 
     template <typename U>
     typename std::enable_if<!std::is_same<U, std::nullptr_t>::value && std::is_same<U, T>::value,
@@ -681,8 +654,18 @@ class Channel {
         return impl_->push(t, true, &abstime);
     }
 
+    template <typename Rep, typename Period>
+    bool push_for(T &&t, std::chrono::duration<Rep, Period> dur) const {
+        auto abstime = RoutineSyncTimer::now() + dur;
+        return impl_->push(std::move(t), true, &abstime);
+    }
+
     bool push_until(T const &t, RoutineSyncTimer::clock_type::time_point deadline) const {
         return impl_->push(t, true, &deadline);
+    }
+
+    bool push_until(T &&t, RoutineSyncTimer::clock_type::time_point deadline) const {
+        return impl_->push(std::move(t), true, &deadline);
     }
 
     template <typename U, typename Rep, typename Period>

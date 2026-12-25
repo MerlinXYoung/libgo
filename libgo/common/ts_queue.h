@@ -1,5 +1,6 @@
 #pragma once
 #include "config.h"
+#include "relaxed_atomic.h"
 #include "spinlock.h"
 #include "util.h"
 
@@ -210,7 +211,7 @@ public:
   lock_t *lock_;
   TSQueueHook *head_;
   TSQueueHook *tail_;
-  volatile std::size_t count_;
+  RelaxedAtomic<std::size_t> count_; // 在锁内修改, 可在锁外读取近似值
   void *check_; // 可选的erase检测
 
 public:
@@ -267,7 +268,7 @@ public:
   }
 
   ALWAYS_INLINE T *pop() {
-    if (head_ == tail_)
+    if (emptyUnsafe())
       return nullptr;
     LockGuard lock(*lock_);
     if (head_ == tail_)
@@ -310,7 +311,7 @@ public:
 
   // O(n), 慎用.
   ALWAYS_INLINE SList<T> pop_front(uint32_t n) {
-    if (head_ == tail_)
+    if (emptyUnsafe())
       return SList<T>();
     LockGuard lock(*lock_);
     if (head_ == tail_)
@@ -339,7 +340,7 @@ public:
 
   // O(n), 慎用.
   ALWAYS_INLINE SList<T> pop_back(uint32_t n) {
-    if (head_ == tail_)
+    if (emptyUnsafe())
       return SList<T>();
     LockGuard lock(*lock_);
     return pop_backWithoutLock(n);
@@ -367,7 +368,7 @@ public:
   }
 
   ALWAYS_INLINE SList<T> pop_all() {
-    if (head_ == tail_)
+    if (emptyUnsafe())
       return SList<T>();
     LockGuard lock(*lock_);
     return pop_allWithoutLock();
@@ -424,7 +425,7 @@ public:
     hook->next = nullptr;
     hook->check_ = check_;
     DebugPrint(dbg_suspend, "pushWithoutLock before this=0x%p size=%lu",
-               (void *)this, count_);
+               (void *)this, (std::size_t)count_);
     ++count_;
     if (refCount)
       IncrementRef(element);

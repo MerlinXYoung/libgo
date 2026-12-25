@@ -31,7 +31,7 @@ class Scheduler {
     static Scheduler *Create();
 
     // 创建一个协程
-    void CreateTask(TaskF const &fn, TaskOpt const &opt);
+    void CreateTask(TaskF fn, TaskOpt const &opt);
 
     // 当前是否处于协程中
     bool IsCoroutine() const;
@@ -73,7 +73,7 @@ class Scheduler {
   public:
     inline TimerType &GetTimer() { return timer_ ? *timer_ : StaticGetTimer(); }
 
-    inline bool IsStop() const noexcept { return stop_; }
+    inline bool IsStop() const noexcept { return stop_.load(std::memory_order_acquire); }
 
     static bool &IsExiting() noexcept;
 
@@ -114,7 +114,7 @@ class Scheduler {
 
     atomic_t<uint32_t> taskCount_{0};
 
-    volatile uint32_t lastActive_ = 0;
+    std::atomic<uint32_t> lastActive_{0};
 
     TimerType *timer_ = nullptr;
 
@@ -125,7 +125,7 @@ class Scheduler {
 
     std::mutex stopMtx_;
 
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
 };
 
 }  // namespace co

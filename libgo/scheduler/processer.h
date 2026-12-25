@@ -1,6 +1,7 @@
 #pragma once
 #include "../common/clock.h"
 #include "../common/config.h"
+#include "../common/relaxed_atomic.h"
 #include "../common/ts_queue.h"
 #include "../task/task.h"
 
@@ -28,7 +29,7 @@ class Processer {
 
     // 激活态
     // 非激活的P仅仅是不能接受新的协程加入, 仍然可以强行AddTask并正常处理.
-    volatile bool active_ = true;
+    std::atomic<bool> active_{true};
 
     // 当前正在运行的协程
     Task *runningTask_{nullptr};
@@ -38,11 +39,11 @@ class Processer {
     int addNewQuota_ = 0;
 
     // 当前正在运行的协程本次调度开始的时间戳(Dispatch线程专用)
-    volatile int64_t markTick_ = 0;
-    volatile uint64_t markSwitch_ = 0;
+    int64_t markTick_ = 0;
+    uint64_t markSwitch_ = 0;
 
-    // 协程调度次数
-    volatile uint64_t switchCount_ = 0;
+    // 协程调度次数, 仅由本线程修改, 调度线程读取
+    RelaxedAtomic<uint64_t> switchCount_;
 
     // 协程队列
     typedef TSQueue<Task, true> TaskQueue;

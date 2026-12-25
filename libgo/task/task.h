@@ -45,7 +45,7 @@ struct Task : public TSQueueHook,
 
   atomic_t<uint64_t> suspendId_{0};
 
-  Task(TaskF const &fn, std::size_t stack_size);
+  Task(TaskF fn, std::size_t stack_size);
   ~Task();
 
   // 只在调度器栈上调用

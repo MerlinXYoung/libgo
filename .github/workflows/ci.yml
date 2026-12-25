@@ -87,7 +87,8 @@ jobs:
           printf '#define ENABLE_DEBUGGER 0\n#define ENABLE_HOOK 1\n' > libgo/common/cmake_config.h
           echo '#include <libgo/libgo.h>
           int main() { go [] {}; }' > /tmp/header.cpp
-          for cxx in g++ clang++; do
+          # C++20 起弃用了部分 volatile 用法, 头文件中的此类警告会出现在使用方的构建里
+          for cxx in "g++ -Werror=volatile" "clang++ -Werror=deprecated-volatile"; do
             for std in 11 14 17 20 23; do
               echo "== $cxx C++$std"
               $cxx -std=c++$std -fsyntax-only -I. /tmp/header.cpp

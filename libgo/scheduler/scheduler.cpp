@@ -67,9 +67,9 @@ Scheduler::~Scheduler() {
     Stop();
 }
 
-void Scheduler::CreateTask(TaskF const &fn, TaskOpt const &opt) {
+void Scheduler::CreateTask(TaskF fn, TaskOpt const &opt) {
     Task *tk = new Task(
-        fn, opt.stack_size_ ? opt.stack_size_ : CoroutineOptions::getInstance().stack_size);
+        std::move(fn), opt.stack_size_ ? opt.stack_size_ : CoroutineOptions::getInstance().stack_size);
     //    printf("new tk = %p  impl = %p\n", tk, tk->impl_);
     tk->SetDeleter(Deleter(&Scheduler::DeleteTask, this));
     tk->id_ = ++GetTaskIdFactory();
@@ -269,7 +269,7 @@ void Scheduler::LoadBalance(Scheduler::ActiveMap &actives, std::size_t activeTas
 }
 void Scheduler::DispatcherThread() {
     DebugPrint(dbg_scheduler, "---> Start DispatcherThread");
-    while (!stop_) {
+    while (!IsStop()) {
         // TODO: 用condition_variable降低cpu使用率
         std::this_thread::sleep_for(
             std::chrono::microseconds(CoroutineOptions::getInstance().dispatcher_thread_cycle_us));
@@ -286,13 +286,13 @@ void Scheduler::DispatcherThread() {
             // 等待中的p不能算阻塞,无法加入新协程导致p饿死
             if (!p->IsWaiting() && p->IsBlocking()) {
                 blockings[i] = p->RunnableSize();
-                if (p->active_) {
-                    p->active_ = false;
+                if (p->active_.load(std::memory_order_relaxed)) {
+                    p->active_.store(false, std::memory_order_relaxed);
                     DebugPrint(dbg_scheduler, "Block processer(%d)", (int)i);
                 }
             }
 
-            if (p->active_) isActiveCount++;
+            if (p->active_.load(std::memory_order_relaxed)) isActiveCount++;
         }
 
         // 还可激活几个P
@@ -304,17 +304,17 @@ void Scheduler::DispatcherThread() {
             std::size_t loadaverage = p->RunnableSize();
             totalLoadaverage += loadaverage;
 
-            if (!p->active_) {
+            if (!p->active_.load(std::memory_order_relaxed)) {
                 // 处于等待中的p也应该唤醒
                 if (activeQuota > 0 && (!p->IsBlocking() || p->IsWaiting())) {
-                    p->active_ = true;
+                    p->active_.store(true, std::memory_order_relaxed);
                     activeQuota--;
                     DebugPrint(dbg_scheduler, "Active processer(%d)", (int)i);
-                    lastActive_ = i;
+                    lastActive_.store(i, std::memory_order_relaxed);
                 }
             }
 
-            if (p->active_) {
+            if (p->active_.load(std::memory_order_relaxed)) {
                 actives.insert(ActiveMap::value_type{loadaverage, i});
                 activeTasks += p->RunnableSize();
                 p->Mark();
@@ -344,23 +344,23 @@ void Scheduler::DispatcherThread() {
 void Scheduler::AddTask(Task *tk) {
     DebugPrint(dbg_scheduler, "Add task(%s) to runnable list.", tk->DebugInfo());
     auto proc = tk->proc_;
-    if (proc && proc->active_) {
+    if (proc && proc->active_.load(std::memory_order_relaxed)) {
         proc->AddTask(tk);
         return;
     }
 
     proc = Processer::GetCurrentProcesser();
-    if (proc && proc->active_ && proc->GetScheduler() == this) {
+    if (proc && proc->active_.load(std::memory_order_relaxed) && proc->GetScheduler() == this) {
         proc->AddTask(tk);
         return;
     }
 
     std::size_t pcount = processers_.size();
-    std::size_t idx = lastActive_;
+    std::size_t idx = lastActive_.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < pcount; ++i, ++idx) {
         idx = idx % pcount;
         proc = processers_[idx];
-        if (proc && proc->active_) break;
+        if (proc && proc->active_.load(std::memory_order_relaxed)) break;
     }
     proc->AddTask(tk);
 }
