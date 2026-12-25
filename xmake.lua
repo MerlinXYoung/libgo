@@ -167,6 +167,8 @@ local function add_test_target(source)
         if has_config("small_test") then
             add_defines("SMALL_TEST")
         end
+        -- 部分旧测试包含已弃用的 boost/timer.hpp, 新版Boost默认拒绝编译
+        add_defines("BOOST_TIMER_ENABLE_DEPRECATED")
 
         local boost_includedir = os.getenv("LIBGO_BOOST_INCLUDEDIR")
         if boost_includedir then

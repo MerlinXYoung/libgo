@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["**.md", "imgs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "imgs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支有新提交时取消旧的运行
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BOOST_PACKAGES: >-
+    libboost-dev libboost-thread-dev libboost-system-dev libboost-date-time-dev
+    libboost-chrono-dev libboost-regex-dev libboost-atomic-dev
+
+jobs:
+  # release 构建(与下游正式构建相同, 默认隐藏符号)下运行全部测试.
+  # clang 会把线程局部变量的地址缓存到挂起点之外, 与 gcc 暴露的问题不同, 因此两者都要跑.
+  test:
+    name: test (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+      - name: Install Boost (仅测试需要)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq $BOOST_PACKAGES
+      - name: Build
+        run: |
+          xmake f -P . -m release --toolchain=${{ matrix.toolchain }} -y
+          xmake build -P . -g tests
+      - name: Test
+        run: tools/ci/run_tests.sh "$(dirname "$(find build -name timer_race.t)")"
+
+  asan:
+    name: asan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+      - name: Install Boost (仅测试需要)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq $BOOST_PACKAGES
+      - name: Build
+        run: |
+          xmake f -P . -m release -y \
+            --cxflags="-fsanitize=address -fno-omit-frame-pointer" --ldflags="-fsanitize=address"
+          for t in $ASAN_TARGETS; do xmake build -P . "$t"; done
+        env:
+          ASAN_TARGETS: >-
+            test_timer_race test_rutex_timeout test_exception_switch
+            test_new_task_starvation test_hook_blocking_io test_hook_exit_order
+      # detect_stack_use_after_return=0: ASan 的伪栈与协程栈切换不兼容.
+      # detect_leaks=0: 调度器在进程退出时不回收, 会报告固定的泄漏.
+      - name: Test
+        run: >-
+          tools/ci/run_tests.sh "$(dirname "$(find build -name timer_race.t)")"
+          timer_race rutex_timeout exception_switch new_task_starvation blocking_io exit_order
+        env:
+          ASAN_OPTIONS: detect_stack_use_after_return=0:detect_leaks=0
+
+  # 下游以不同的语言标准包含公共头文件
+  headers:
+    name: headers (C++11 ~ C++23)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile public headers
+        run: |
+          printf '#define ENABLE_DEBUGGER 0\n#define ENABLE_HOOK 1\n' > libgo/common/cmake_config.h
+          echo '#include <libgo/libgo.h>
+          int main() { go [] {}; }' > /tmp/header.cpp
+          for cxx in g++ clang++; do
+            for std in 11 14 17 20 23; do
+              echo "== $cxx C++$std"
+              $cxx -std=c++$std -fsyntax-only -I. /tmp/header.cpp
+            done
+          done

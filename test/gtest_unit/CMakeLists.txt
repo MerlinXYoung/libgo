@@ -35,6 +35,9 @@ if (${SMALL_TEST} STREQUAL "ON")
     add_definitions(-DSMALL_TEST)
 endif()
 
+# 部分旧测试包含已弃用的 boost/timer.hpp, 新版Boost默认拒绝编译
+add_definitions(-DBOOST_TIMER_ENABLE_DEPRECATED)
+
 include(${PROJECT_SOURCE_DIR}/boost.cmake)
 
 include_directories(${PROJECT_SOURCE_DIR}/../../third_party/gtest/include)
