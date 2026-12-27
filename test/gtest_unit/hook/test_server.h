@@ -27,8 +27,9 @@ struct TestServer
 
     static io_service& get_io_service()
     {
-        static io_service ios;
-        return ios;
+        // 故意不析构: 进程退出时服务线程仍在使用它
+        static io_service* ios = new io_service;
+        return *ios;
     }
 
     TestServer() : ios_(get_io_service()), is_work_(true)
@@ -67,7 +68,7 @@ struct TestServer
 #ifdef _WIN32
         work_thread_.interrupt();
 #else
-        exit(0);
+        work_thread_.detach();   // 不在这里调用exit: 会把失败的退出码改成0
 #endif
     }
 
