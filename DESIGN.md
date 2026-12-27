@@ -621,6 +621,7 @@ sequenceDiagram
 - **阻塞 fd 上的读写（已重写）**：内核 fd 保持阻塞模式，协程中以 `MSG_DONTWAIT`（socket）或“锁内 `poll(0)` 后调用”（管道、`accept`）尝试，遇到 `EAGAIN` 才挂起，唤醒后重试；流式写入循环到写完，期间持有按到达顺序交接的 `WriteLock`。每次继续之前确认 fd 仍是原来的对象，已关闭则返回 `EBADF`。原先“等到就绪后直接调用”会在缓冲区不足、多个等待者或 fd 被复用时阻塞整个调度线程。
   - **仍可能阻塞调度线程**：设置了 `SO_RCVLOWAT` 的流式接收；`MSG_WAITALL` 与 `MSG_PEEK`、控制消息缓冲区或 `SO_PASSCRED` 同时使用；流式发送附带 `SCM_RIGHTS` 以外的控制消息或使用 `MSG_ZEROCOPY`。这些用法的语义无法在用户态准确重现，交由内核完成。
   - **与内核的差异**：`MSG_WAITALL` 不在带外数据标记和 `SCM_RIGHTS` 边界处停下；unix socket 写入挂起时，`shutdown` 最多约 100ms 后才被发现。
+- **poll 误报可读（已修复）**：`poll` 超时后等待者失效，但 fd 仍登记在 epoll 中。若数据恰在此时到达，reactor 线程取走事件后、调用 `Trigger` 之前，协程可能已读完数据并加入下一次等待，随即被这个旧事件唤醒。原先直接返回可读，“先 `poll(超时)` 再阻塞 `read`”的调用者会无限期挂起，超时失去作用。现在被唤醒后用 `poll(0)` 重新确认，确无事件则按剩余时间继续等待（回归 `test/gtest_unit/hook/poll_spurious.cpp`）。
 - **hook 符号必须导出**：以 `-fvisibility=hidden` 编译（xmake release 默认如此）时，若不导出，动态库（libpq、hiredis 等）的调用会绕过 hook 且没有提示。`hook.cpp` 用 `#pragma GCC visibility` 固定导出。
 - **风险现状（2026-12-12 修复批次后）**：已修复 `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` 源 fd（H-04）、connect 改查 `SO_ERROR` 区分 `ECONNREFUSED`（H-08）、`libgo_poll` 全无效 fd 的返回值/errno（M-14）与 `libgo_epoll_wait` timeout（M-15），并新增可 hook 的 `close_range()` 清理（M-13，裸 `syscall(SYS_close*)` 仍属文档化限制）。**仍存在**：fd 以「号码」为身份、无代际标记的 close/复用 ABA（H-07，Inconclusive）；Windows 选择器 `Interrupter::reset()` 死循环（H-11，Windows-only）。
 

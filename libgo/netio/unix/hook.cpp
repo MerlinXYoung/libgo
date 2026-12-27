@@ -14,6 +14,7 @@
 #include <map>
 #include <netdb.h>
 #include <poll.h>
+#include <vector>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -49,7 +50,7 @@ bool setTcpConnectTimeout(int fd, int milliseconds) {
 // defined below (needs the reactor/poll plumbing); forward-declared here so
 // libgo_epoll_wait can yield through it.
 inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
-                      bool nonblocking_check);
+                      bool nonblocking_check, bool recheck = true);
 
 // Coroutine-friendly epoll_wait.
 //
@@ -109,8 +110,13 @@ int libgo_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 #elif defined(LIBGO_SYS_FreeBSD)
 #endif
 
+// @recheck: 被唤醒后重新确认就绪状态.
+//
+// 等待超时后fd仍登记在epoll中. reactor线程取到事件后, 数据可能已被读走, 而本次等待在其后才
+// 加入并被这个旧事件唤醒. 若照样返回就绪, 调用者随后的阻塞read会无限期等待, poll的超时失去
+// 作用. 自身会以不阻塞的方式重试的调用者(IoWaiter)不需要确认.
 inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
-                      bool nonblocking_check) {
+                      bool nonblocking_check, bool recheck) {
   Task *tk = Processer::GetCurrentTask();
   DebugPrint(dbg_hook,
              "task(%s) hook libgo_poll(first-fd=%d, nfds=%d, timeout=%d, "
@@ -159,66 +165,112 @@ inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
     if (res < 0) return res;
   }
 
-  short int *arrRevents = new short int[nfds];
-  memset(arrRevents, 0, sizeof(short int) * nfds);
-  std::shared_ptr<short int> revents(arrRevents,
-                                     [](short int *p) { delete[] p; });
-
-  Processer::SuspendEntry entry;
-  if (timeout > 0)
-    entry = Processer::Suspend(std::chrono::milliseconds(timeout));
-  else
-    entry = Processer::Suspend();
-
-  // add file descriptor into epoll or poll.
-  bool added = false;
-  for (nfds_t i = 0; i < nfds; ++i) {
-    pollfd &pfd = fds[i];
-    pfd.revents = 0; // clear revents
-    if (pfd.fd < 0)
-      continue;
-
-    if (!Reactor::Select(pfd.fd).Add(pfd.fd, pfd.events,
-                                     Reactor::Entry(entry, revents, i))) {
-      // bad file descriptor
-      arrRevents[i] = POLLNVAL;
-      continue;
-    }
-
-    added = true;
+  // 确认之前fd可能已被其他协程关闭, 编号又被新的fd复用. 记下原来的context用于识别.
+  std::vector<FdContextPtr> ctxs;
+  auto isReplaced = [&](nfds_t i) {
+    return HookHelper::getInstance().GetFdContext(fds[i].fd) != ctxs[i];
+  };
+  typedef std::chrono::steady_clock Clock;
+  Clock::time_point deadline;
+  if (recheck) {
+    ctxs.resize(nfds);
+    for (nfds_t i = 0; i < nfds; ++i)
+      if (fds[i].fd >= 0)
+        ctxs[i] = HookHelper::getInstance().GetFdContext(fds[i].fd);
+    if (timeout > 0)
+      deadline = Clock::now() + std::chrono::milliseconds(timeout);
   }
 
-  if (!added) {
-    // 全部fd都无法加入epoll
-    //
+  for (;;) {
+    short int *arrRevents = new short int[nfds];
+    memset(arrRevents, 0, sizeof(short int) * nfds);
+    std::shared_ptr<short int> revents(arrRevents,
+                                       [](short int *p) { delete[] p; });
+
+    Processer::SuspendEntry entry;
+    if (timeout > 0)
+      entry = Processer::Suspend(std::chrono::milliseconds(timeout));
+    else
+      entry = Processer::Suspend();
+
+    // add file descriptor into epoll or poll.
+    bool added = false;
+    bool replaced = false;
+    for (nfds_t i = 0; i < nfds; ++i) {
+      pollfd &pfd = fds[i];
+      pfd.revents = 0; // clear revents
+      if (pfd.fd < 0)
+        continue;
+
+      if (!Reactor::Select(pfd.fd).Add(pfd.fd, pfd.events,
+                                       Reactor::Entry(entry, revents, i))) {
+        // bad file descriptor
+        arrRevents[i] = POLLNVAL;
+        continue;
+      }
+
+      added = true;
+      // 加入之后再比较: 若此时未变, 则加入的是原来的context, 以后关闭时会被唤醒
+      if (recheck && isReplaced(i))
+        replaced = true;
+    }
+
+    // 全部fd都无法加入epoll, 或已不是原来的fd: 不等待
+    if (!added || replaced)
+      Processer::Wakeup(entry);
+
+    Processer::StaticCoYield();
+
     // M-14 (fixed): POSIX says an invalid descriptor is *counted* in the
     // return value and gets POLLNVAL in revents, while descriptors with a
-    // negative fd are ignored (revents = 0).  The old code returned `nfds`
-    // (so a mixed batch of invalid + negative fds over-counted) and forced
-    // errno = 0.  Count the fds that actually have revents and leave errno
-    // untouched on success.
+    // negative fd are ignored (revents = 0).  Count the fds that actually have
+    // revents and leave errno untouched on success.
     int n = 0;
     for (nfds_t i = 0; i < nfds; ++i) {
       fds[i].revents = arrRevents[i];
       if (fds[i].revents)
         ++n;
     }
-    Processer::Wakeup(entry);
-    Processer::StaticCoYield();
-    errno = callerErrno;
+
+    if (added && recheck && (n > 0 || replaced)) {
+      // 无效的和已被替换的fd不能再查
+      std::vector<pollfd> actual(fds, fds + nfds);
+      for (nfds_t i = 0; i < nfds; ++i) {
+        if (fds[i].fd < 0)
+          continue;
+        if (!(fds[i].revents & POLLNVAL) && isReplaced(i))
+          fds[i].revents = POLLNVAL;
+        if (fds[i].revents & POLLNVAL)
+          actual[i].fd = -1;
+      }
+      if (CallWithoutINTR<int>(poll_f, actual.data(), nfds, 0) < 0)
+        return -1;
+
+      n = 0;
+      for (nfds_t i = 0; i < nfds; ++i) {
+        if (actual[i].fd >= 0)
+          fds[i].revents = actual[i].revents;
+        if (fds[i].revents)
+          ++n;
+      }
+
+      if (n == 0) {
+        if (timeout > 0) {
+          const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+              deadline - Clock::now()).count();
+          if (left > 0) {
+            timeout = static_cast<int>((left + 999) / 1000);
+            continue;
+          }
+        } else {
+          continue;
+        }
+      }
+    }
+
+    errno = callerErrno;  // M-14: poll() succeeded, keep the caller's errno
     return n;
   }
-
-  Processer::StaticCoYield();
-
-  int n = 0;
-  for (nfds_t i = 0; i < nfds; ++i) {
-    fds[i].revents = arrRevents[i];
-    if (fds[i].revents)
-      ++n;
-  }
-  errno = callerErrno;  // M-14: poll() succeeded, keep the caller's errno
-  return n;
 }
 } // namespace co
 
@@ -294,7 +346,7 @@ public:
       pfd.fd = fd_;
       pfd.events = event_;
       pfd.revents = 0;
-      int n = libgo_poll(&pfd, 1, timeout, false);
+      int n = libgo_poll(&pfd, 1, timeout, false, false);
       if (n < 0)
         return false;
       // 等待超时后由LimitByDeadline判断是否已到截止时间
