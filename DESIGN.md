@@ -167,7 +167,6 @@ classDiagram
         -uint32 id_
         -volatile bool active_
         -Task* runningTask_
-        -Task* nextTask_
         -int addNewQuota_
         -uint64 markTick_
         -uint64 markSwitch_
@@ -254,12 +253,12 @@ classDiagram
 ### 3.2 关键机制
 
 - **队列结构**（`scheduler/processer.cpp:14`）：`waitQueue_` 与 `runnableQueue_` 共享同一把锁（`waitQueue_.setLock(&runnableQueue_.LockRef())`）；`newQueue_` 独立锁；`gcQueue_` 用 `FakeLock`（单线程假设）。运行中的任务保持在 `runnableQueue_` 队头（`front()` 不出队）。
-- **工作窃取**（`processer.cpp:238-294`）：`Steal(n)` 先偷 `newQueue_` 尾部，不足则锁住 `runnableQueue_` 用 `check_` 代际戳排除 `runningTask_/nextTask_` 后摘尾部；`StealAll()` 即 `Steal(0)`。dispatcher 每 1ms（`dispatcher_thread_cycle_us` 默认 1000µs）醒来收集活跃/阻塞表，把任务从重 P 迁给轻 P，并在全阻塞时扩容线程。
+- **工作窃取**（`processer.cpp:238-294`）：`Steal(n)` 先偷 `newQueue_` 尾部，不足则锁住 `runnableQueue_` 用 `check_` 代际戳排除 `runningTask_` 后摘尾部；`StealAll()` 即 `Steal(0)`。dispatcher 每 1ms（`dispatcher_thread_cycle_us` 默认 1000µs）醒来收集活跃/阻塞表，把任务从重 P 迁给轻 P，并在全阻塞时扩容线程。
 - **引用计数**（`util.h:35-295`）：强引用 `reference_` + 弱引用 `weak_`，队列增删严格配平；`SuspendEntry` 用弱引用 + 代际 id，唤醒时 `weak.lock()` + `id == TaskRefSuspendId(tk)` 双校验（`processer.cpp:370-376`），保证「一次挂起只被唤醒一次」，且失效的 entry 是安全的。
 - **栈切换**：`jump_x86_64_sysv_elf_gas.S:38-95` 通过 `jmp *%r8` 间接跳转（非 call），两个汇编文件均无 `.cfi_*` 元数据 → C++ 异常不能跨越协程栈帧展开（原 H-05）。**本批次已修复**：`Task::Run()` 改为**无条件** try/catch，异常在协程栈内捕获后写入 `Task::eptr_`，由 `Processer::Process()` 在 done 分支、即调度器栈上 `rethrow_exception`，异常以原类型穿出 `Scheduler::Start()`，不再跨越 fcontext（回归 `REVIEW/verify/h05.cpp`，见 §3.3 时序图）。`finish` 入口在协程函数自然返回时会 `_exit` 整个进程，所以 `Task::Run()` 必须以 `StaticCoYield()` 结束（`task.cpp:73-74`）。
 - **C++ 异常状态**：运行时按线程保存正在处理的异常链和未捕获计数（`__cxa_get_globals`）。每个 `Task` 各存一份（`context/eh_globals.h`），由调度器在 `SwapIn` 前后交换，因此可以在 `catch` 块中或栈展开期间挂起。两边都为空时（绝大多数切换）只读不写，避免写入再读回的数据依赖拖慢切换。Windows 尚未实现。回归 `test/gtest_unit/exception_switch.cpp`。
 - **调度器上下文**：协程切出时返回的位置存放在 `Processer::schedulerContext_`，不使用线程局部变量。协程让出后可能在另一个线程恢复，而编译器会缓存线程局部变量的地址；`Processer::GetCurrentProcesser()` 因同样的原因不能内联。回归 `test/gtest_unit/yield_migrate.cpp`。
-- **让出后的顺序**：`co_yield` 的协程由 `TSQueue::moveToBackWithoutLock` 移到就绪队列末尾，与新加入的协程轮流执行。
+- **让出后的顺序**：`co_yield` 的协程由 `TSQueue::moveToBackWithoutLock` 移到就绪队列末尾，与新加入的协程轮流执行。每次切换都从队首取下一个协程，而不是沿着当前协程的 `next` 继续：`Steal` 会把正在执行的协程放回队尾，排到它前面的协程否则会一直得不到执行（回归 `test/gtest_unit/new_task_starvation.cpp`）。
 - **调度公平性**：`co_yield` 的协程回到可运行队列末尾；每轮循环以及每 64 次切换取一次 `newQueue_`。原先只在可运行队列走空时才取，持续有协程被唤醒时，新建的和被偷来的协程得不到执行。回归 `test/gtest_unit/new_task_starvation.cpp`。
 - **使用方的编译选项**：Linux 上，在协程中访问 `errno` 的 C++ 代码必须以 `-D__const__=__unused__` 编译（本库自身也是如此）。否则编译器会在函数内缓存 `errno` 的地址，协程换线程恢复后读写的是旧线程的 `errno`；`pthread_self()` 同理。
 - **跨线程读取的计数**：队列长度、切换次数等由单一线程或在锁内修改、其他线程读取近似值的变量使用 `RelaxedAtomic`（`common/relaxed_atomic.h`），以“读出再写回”实现，不引入原子读改写的开销。
