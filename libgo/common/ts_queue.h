@@ -239,20 +239,14 @@ public:
 
   ALWAYS_INLINE void front(T *&out) {
     LockGuard lock(*lock_);
-    out = (T *)head_->next;
-    if (out)
-      out->check_ = check_;
+    out = frontWithoutLock();
   }
 
-  ALWAYS_INLINE void next(T *ptr, T *&out) {
-    LockGuard lock(*lock_);
-    nextWithoutLock(ptr, out);
-  }
-
-  ALWAYS_INLINE void nextWithoutLock(T *ptr, T *&out) {
-    out = (T *)ptr->next;
+  ALWAYS_INLINE T *frontWithoutLock() {
+    T *out = (T *)head_->next;
     if (out)
       out->check_ = check_;
+    return out;
   }
 
   ALWAYS_INLINE bool empty() const noexcept {

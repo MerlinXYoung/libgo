@@ -133,47 +133,37 @@ void Processer::Process() {
 #endif
 
       switch (runningTask_->state_) {
+      // 每次都从队首取下一个协程, 保证先排队的先执行. 不能沿着当前协程的next继续: Steal会改变
+      // 队列中的顺序, 排到当前协程前面的将一直得不到执行.
       case TaskState::runnable: {
         std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
-        auto next = (Task *)runningTask_->next;
-        if (next) {
-          // 让出的协程回到队尾, 与新加入的协程轮流执行. 若留在原位, 队尾不断有新协程加入时,
-          // 将永远轮不到它.
-          runnableQueue_.moveToBackWithoutLock(runningTask_);
-          runningTask_ = next;
-          runningTask_->check_ = runnableQueue_.check_;
-          break;
-        }
-
-        if (addNewQuota_ < 1 || newQueue_.emptyUnsafe()) {
-          runningTask_ = nullptr;
-        } else {
-          lock.unlock();
-          if (AddNewTasks()) {
-            runnableQueue_.next(runningTask_, runningTask_);
-            --addNewQuota_;
+        runnableQueue_.moveToBackWithoutLock(runningTask_);
+        Task *next = runnableQueue_.frontWithoutLock();
+        if (next == runningTask_) {   // 队列中只有它自己
+          if (addNewQuota_ < 1 || newQueue_.emptyUnsafe()) {
+            next = nullptr;
           } else {
-            std::unique_lock<TaskQueue::lock_t> lock2(runnableQueue_.LockRef());
-            runningTask_ = nullptr;
+            lock.unlock();
+            AddNewTasks();
+            --addNewQuota_;
+            lock.lock();
+            runnableQueue_.moveToBackWithoutLock(runningTask_);
+            next = runnableQueue_.frontWithoutLock();
           }
         }
-
+        runningTask_ = next;
       } break;
 
       case TaskState::block: {
         std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
-        runningTask_ = nextTask_;
-        nextTask_ = nullptr;
+        runningTask_ = runnableQueue_.frontWithoutLock();
       } break;
 
       case TaskState::done:
       default: {
-        runnableQueue_.next(runningTask_, nextTask_);
-        if (!nextTask_ && addNewQuota_ > 0) {
-          if (AddNewTasks()) {
-            runnableQueue_.next(runningTask_, nextTask_);
-            --addNewQuota_;
-          }
+        if (runnableQueue_.size() == 1 && addNewQuota_ > 0) {
+          AddNewTasks();
+          --addNewQuota_;
         }
 
         DebugPrint(dbg_task, "task(%s) done.", runningTask_->DebugInfo());
@@ -187,8 +177,7 @@ void Processer::Process() {
         }
 
         std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
-        runningTask_ = nextTask_;
-        nextTask_ = nullptr;
+        runningTask_ = runnableQueue_.frontWithoutLock();
       } break;
       }
     }
@@ -269,18 +258,13 @@ SList<Task> Processer::Steal(std::size_t n) {
       return slist;
 
     std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
-    bool pushRunningTask = false, pushNextTask = false;
+    bool pushRunningTask = false;
     if (runningTask_)
       pushRunningTask = runnableQueue_.eraseWithoutLock(runningTask_, true) ||
                         slist.erase(runningTask_, newQueue_.check_);
-    if (nextTask_)
-      pushNextTask = runnableQueue_.eraseWithoutLock(nextTask_, true) ||
-                     slist.erase(nextTask_, newQueue_.check_);
     auto slist2 = runnableQueue_.pop_backWithoutLock(n - slist.size());
     if (pushRunningTask)
       runnableQueue_.pushWithoutLock(runningTask_);
-    if (pushNextTask)
-      runnableQueue_.pushWithoutLock(nextTask_);
     lock.unlock();
 
     slist2.append(std::move(slist));
@@ -295,18 +279,13 @@ SList<Task> Processer::Steal(std::size_t n) {
     newQueue_.AssertLink();
 
     std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
-    bool pushRunningTask = false, pushNextTask = false;
+    bool pushRunningTask = false;
     if (runningTask_)
       pushRunningTask = runnableQueue_.eraseWithoutLock(runningTask_, true) ||
                         slist.erase(runningTask_, newQueue_.check_);
-    if (nextTask_)
-      pushNextTask = runnableQueue_.eraseWithoutLock(nextTask_, true) ||
-                     slist.erase(nextTask_, newQueue_.check_);
     auto slist2 = runnableQueue_.pop_allWithoutLock();
     if (pushRunningTask)
       runnableQueue_.pushWithoutLock(runningTask_);
-    if (pushNextTask)
-      runnableQueue_.pushWithoutLock(nextTask_);
     lock.unlock();
 
     slist2.append(std::move(slist));
@@ -359,11 +338,9 @@ Processer::SuspendEntry Processer::SuspendBySelf(Task *tk) {
   uint64_t id = ++TaskRefSuspendId(tk);
 
   std::unique_lock<TaskQueue::lock_t> lock(runnableQueue_.LockRef());
-  runnableQueue_.nextWithoutLock(runningTask_, nextTask_);
   runnableQueue_.eraseWithoutLock(runningTask_, false, false);
 
-  DebugPrint(dbg_suspend, "tk(%s) Suspend. nextTask(%s)", tk->DebugInfo(),
-             nextTask_->DebugInfo());
+  DebugPrint(dbg_suspend, "tk(%s) Suspend.", tk->DebugInfo());
   waitQueue_.pushWithoutLock(runningTask_, false);
   return SuspendEntry{WeakPtr<Task>(tk), id};
 }
