@@ -15,7 +15,8 @@ using namespace ::boost::asio::ip;
 using ::boost::system::error_code;
 
 #define assert_false(expr) assert(!(expr))
-#define TEST_PORT 43222
+// 须在系统自动分配的端口范围(Linux默认32768~60999)之外, 否则可能已被其他连接占用
+#define TEST_PORT 23222
 
 struct TestServer
 {
