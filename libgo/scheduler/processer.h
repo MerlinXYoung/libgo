@@ -33,7 +33,6 @@ class Processer {
 
     // 当前正在运行的协程
     Task *runningTask_{nullptr};
-    Task *nextTask_{nullptr};
 
     // 每轮调度只加有限次数新协程, 防止新协程创建新协程产生死循环
     int addNewQuota_ = 0;
