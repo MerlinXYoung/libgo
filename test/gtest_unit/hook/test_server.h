@@ -15,7 +15,8 @@ using namespace ::boost::asio::ip;
 using ::boost::system::error_code;
 
 #define assert_false(expr) assert(!(expr))
-#define TEST_PORT 43222
+// 须在系统自动分配的端口范围(Linux默认32768~60999)之外, 否则可能已被其他连接占用
+#define TEST_PORT 23222
 
 struct TestServer
 {
@@ -27,8 +28,9 @@ struct TestServer
 
     static io_service& get_io_service()
     {
-        static io_service ios;
-        return ios;
+        // 故意不析构: 进程退出时服务线程仍在使用它
+        static io_service* ios = new io_service;
+        return *ios;
     }
 
     TestServer() : ios_(get_io_service()), is_work_(true)
@@ -67,7 +69,7 @@ struct TestServer
 #ifdef _WIN32
         work_thread_.interrupt();
 #else
-        exit(0);
+        work_thread_.detach();   // 不在这里调用exit: 会把失败的退出码改成0
 #endif
     }
 

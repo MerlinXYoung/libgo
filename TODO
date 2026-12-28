@@ -1,13 +1,18 @@
-TODO:
-增加可以与async模型配合使用的协程池, 用户可以将同步网络操作或其他阻塞的请求投递进来(比如:mysql操作),
-    将用户的主循环也放入协程中执行, epollwait变成poll2个fd, 一个epollfd, 一个callback-fd, 以便快速响应.
-    触发后在hook过的用户的epollwait/kqueue/iocp里面调用callback, 以此保证callback和触发点在同一个或同一组线程
-    投递时：if (!channel.TryPush(xx)) go { func(xx); while (co_num < maxPoolNum) { channel >> x; func(x); }}
-实现一个连接池, 与协程池搭配使用, 简化mysql\hiredis等库的使用方式.
-支持同时等待多个Channel
-优化sync库(仿照futex的实现, 尝试无锁队列实现channel)
-master分支兼容macos
-解决第三方库、glibc++ exception使用tls的隐患(pthread_xxx_specific ?)
+TODO(按优先级):
+SharedMutex等待后加锁成功的CAS改为acquire: 目前是release, 在ARM等弱内存序平台上可能读到旧数据(DESIGN.md M-04, 未复现)
+fd增加代际标识: 事件目前只按fd编号查找, fd关闭后编号被复用时, 旧事件可能唤醒新fd的等待者(DESIGN.md H-07, 未复现)
+Scheduler::Stop等待全部调度线程退出: 目前只等待dispatcher线程, 其余线程已detach, 进程退出时可能访问已释放的调度器(DESIGN.md H-12, ASan可复现: 自建调度器用完不调用Stop直接退出)
+修正协程亲缘性: co_affinity选项会保存到TaskOpt, 但调度器从不读取, 目前不起作用
+支持同时等待多个Channel(类似go的select)
+降低空闲唤醒: dispatcher固定每1ms轮询, 定时器每1~20ms轮询, 可改为按事件和到期时间唤醒
+CI增加macOS(kqueue已支持, 但CI只测试Linux)
+补充ConnectionPool, CLS, defer的单元测试(目前只有tutorial中的示例)
+更正过时文档: 默认栈大小, ConnectionPool用法, README中已不存在的编译选项
+
+使用限制(不计划解决):
+第三方库自身的线程局部变量: 协程挂起后可能换线程恢复, 跨越挂起点使用这类状态的库不能在协程中直接调用.
+    异常状态(见context/eh_globals.h)和errno(编译时定义-D__const__=__unused__, 见xmake.lua)已处理.
+fork: 子进程中不能继续使用libgo, 后台线程不会被继承, 锁可能处于锁定状态. fork后应立即exec.
 
 Deprecated:
 协程对象Task内存布局调优，tls池化，每个池使用多写一读链表队列，申请时仅在当前线程的池中申请，可以免锁，释放时均衡每个线程的池水水位，可以塞入其他线程的池中。
@@ -15,8 +20,22 @@ Deprecated:
     A）使用环切调度替代现在的星切调度(CoYeild时选择下一个切换目标)，必要时才切换回线程处理epoll、定时器、sleep等逻辑，同时协调好多线程调度
     B）调度器的Run函数里面做了很多协程切换之外的事情，尽量降低这部分在非必要时的cpu消耗，比如：有任务加入定时器是设置一个tls标记为true，只有标记为true时才去处理定时器相关逻辑。
     C）调度器中的runnable队列使用了自旋锁，没有竞争时对原子变量的操作也是比较昂贵的，runnable队列可以优化成多写一读，仅在写入端加锁的队列。
+    (环切的旧尝试见分支ring-switch, 已远落后于master)
+channel改为无锁队列(锁已改为仿照futex实现, 在测出channel是瓶颈之前没有必要)
+在hook过的epoll_wait/kqueue里自动执行协程池的callback(现由用户在主循环中调用CallbackPoint::Run, 用SetNotifyFunc得到通知)
+
+曾经支持, 现已移除:
+shared-stack方案
+编译选项ENABLE_BOOST_COROUTINE  ENABLE_SEGMENTED_STACK
+co_await(定义仍在coroutine.h中, 已注释掉)
+go dispatch(xx) malloc-free(xx,yy)语法(go stack(xxx)现为go co_stack(xxx))
 
 DONE:
+poll被唤醒后重新确认就绪状态, 避免旧事件造成误报可读
+协程池AsyncCoroutinePool, 可与异步框架配合, 处理其中的阻塞调用
+连接池ConnectionPool
+兼容macOS
+异常状态按协程保存, 切换时交换
 支持exception
 优化co_mutex, 为BlockWait抽象出一个WaitObject, 管理等待中的协程, 以免不同的WaitObject竞争同一个全局锁
 阻塞socket的超时设置(RECVTIMEO, SENDTIMEO)在协程中处理
@@ -32,8 +51,6 @@ DONE:
 支持channel特性
 添加命名空间
 HOOK read write时, 不要影响读文件
-使用shared-stack方案, 降低一点点协程切换速度换取内存的节约使用, 支持创建海量协程
-网络IO以外的阻塞调用, 可以使用co_await异步化
 select中对exceptfds正确检测!
 移植Windows: 
     1.HOOK WINAPI, 使用多select模型
@@ -41,7 +58,7 @@ select中对exceptfds正确检测!
     2.ucontext->windows.fiber
 WIN HOOK: send recv WSARecv** WSASend**
 重新尝试boost.context\boost.coroutine
-增加编译选项：ENABLE_BOOST_COROUTINE  DISABLE_HOOK  ENABLE_SEGMENTED_STACK
+增加编译选项：DISABLE_HOOK
 支持多个线程poll同一个fd
 HOOK close接口, 正确模拟阻塞式read/write中被close时的行为(close后唤醒等待这个fd的协程)
 优化性能, HOOK的syscall中减少syscall的调用, 使用缓存数据, 避免频繁切换内核态
@@ -55,8 +72,6 @@ HOOK select poll时, 正确处理文件等非socket句柄
 hook __poll, 源syscall使用__libc_poll, 以支持gethostbyname系列函数
 解决并发调用gethostbyname_r时,内部共用同一个udp socket的问题
 用户调用过poll的fd应该设置对应的readable\writable, 降低io的latency
-go dispatch(xx) stack(xxx) malloc-free(xx,yy) func;用这种灵活的语法替代go_dispatch这种老旧的方式。
-协程亲缘性
 调度器改成多个(1个默认的全局调度器+多个用户自定义调度器), 去除全局访问点, go增加参数指定调度器.
 以glibc的静、动态链接方式来区分hook实现方法, 而不是libgo库本身.(try:优先尝试dlysm, 失败后再用__xxx的方式)
 Scheduler::Stop用于安全退出main函数

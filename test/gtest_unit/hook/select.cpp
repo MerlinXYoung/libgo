@@ -101,7 +101,7 @@ void connect_me(int fd)
 {
     sockaddr_in addr;
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(43222);
+    addr.sin_port = htons(TEST_PORT);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     int r = connect(fd, (sockaddr*)&addr, sizeof(addr));
     EXPECT_EQ(r, 0);

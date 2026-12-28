@@ -252,8 +252,8 @@ classDiagram
 
 ### 3.2 关键机制
 
-- **队列结构**（`scheduler/processer.cpp:14`）：`waitQueue_` 与 `runnableQueue_` 共享同一把锁（`waitQueue_.setLock(&runnableQueue_.LockRef())`）；`newQueue_` 独立锁；`gcQueue_` 用 `FakeLock`（单线程假设）。运行中的任务保持在 `runnableQueue_` 队头（`front()` 不出队）。
-- **工作窃取**（`processer.cpp:238-294`）：`Steal(n)` 先偷 `newQueue_` 尾部，不足则锁住 `runnableQueue_` 用 `check_` 代际戳排除 `runningTask_` 后摘尾部；`StealAll()` 即 `Steal(0)`。dispatcher 每 1ms（`dispatcher_thread_cycle_us` 默认 1000µs）醒来收集活跃/阻塞表，把任务从重 P 迁给轻 P，并在全阻塞时扩容线程。
+- **队列结构**（`scheduler/processer.cpp:14`）：`waitQueue_` 与 `runnableQueue_` 共享同一把锁（`waitQueue_.setLock(&runnableQueue_.LockRef())`）；`newQueue_` 独立锁；`gcQueue_` 用 `FakeLock`（单线程假设）。运行中的任务留在 `runnableQueue_` 中，不出队；通常在队首，被 `Steal` 放回后可能在队尾，因此不能依赖它的位置。
+- **工作窃取**（`processer.cpp:238-294`）：`Steal(n)` 先偷 `newQueue_` 尾部，不足则锁住 `runnableQueue_` 用 `check_` 代际戳取出 `runningTask_` 后摘尾部，再把它放回队尾；`StealAll()` 即 `Steal(0)`。dispatcher 每 1ms（`dispatcher_thread_cycle_us` 默认 1000µs）醒来收集活跃/阻塞表，把任务从重 P 迁给轻 P，并在全阻塞时扩容线程。
 - **引用计数**（`util.h:35-295`）：强引用 `reference_` + 弱引用 `weak_`，队列增删严格配平；`SuspendEntry` 用弱引用 + 代际 id，唤醒时 `weak.lock()` + `id == TaskRefSuspendId(tk)` 双校验（`processer.cpp:370-376`），保证「一次挂起只被唤醒一次」，且失效的 entry 是安全的。
 - **栈切换**：`jump_x86_64_sysv_elf_gas.S:38-95` 通过 `jmp *%r8` 间接跳转（非 call），两个汇编文件均无 `.cfi_*` 元数据 → C++ 异常不能跨越协程栈帧展开（原 H-05）。**本批次已修复**：`Task::Run()` 改为**无条件** try/catch，异常在协程栈内捕获后写入 `Task::eptr_`，由 `Processer::Process()` 在 done 分支、即调度器栈上 `rethrow_exception`，异常以原类型穿出 `Scheduler::Start()`，不再跨越 fcontext（回归 `REVIEW/verify/h05.cpp`，见 §3.3 时序图）。`finish` 入口在协程函数自然返回时会 `_exit` 整个进程，所以 `Task::Run()` 必须以 `StaticCoYield()` 结束（`task.cpp:73-74`）。
 - **C++ 异常状态**：运行时按线程保存正在处理的异常链和未捕获计数（`__cxa_get_globals`）。每个 `Task` 各存一份（`context/eh_globals.h`），由调度器在 `SwapIn` 前后交换，因此可以在 `catch` 块中或栈展开期间挂起。两边都为空时（绝大多数切换）只读不写，避免写入再读回的数据依赖拖慢切换。Windows 尚未实现。回归 `test/gtest_unit/exception_switch.cpp`。
@@ -620,6 +620,7 @@ sequenceDiagram
 - **阻塞 fd 上的读写（已重写）**：内核 fd 保持阻塞模式，协程中以 `MSG_DONTWAIT`（socket）或“锁内 `poll(0)` 后调用”（管道、`accept`）尝试，遇到 `EAGAIN` 才挂起，唤醒后重试；流式写入循环到写完，期间持有按到达顺序交接的 `WriteLock`。每次继续之前确认 fd 仍是原来的对象，已关闭则返回 `EBADF`。原先“等到就绪后直接调用”会在缓冲区不足、多个等待者或 fd 被复用时阻塞整个调度线程。
   - **仍可能阻塞调度线程**：设置了 `SO_RCVLOWAT` 的流式接收；`MSG_WAITALL` 与 `MSG_PEEK`、控制消息缓冲区或 `SO_PASSCRED` 同时使用；流式发送附带 `SCM_RIGHTS` 以外的控制消息或使用 `MSG_ZEROCOPY`。这些用法的语义无法在用户态准确重现，交由内核完成。
   - **与内核的差异**：`MSG_WAITALL` 不在带外数据标记和 `SCM_RIGHTS` 边界处停下；unix socket 写入挂起时，`shutdown` 最多约 100ms 后才被发现。
+- **poll 误报可读（已修复）**：`poll` 超时后等待者失效，但 fd 仍登记在 epoll 中。若数据恰在此时到达，reactor 线程取走事件后、调用 `Trigger` 之前，协程可能已读完数据并加入下一次等待，随即被这个旧事件唤醒。原先直接返回可读，“先 `poll(超时)` 再阻塞 `read`”的调用者会无限期挂起，超时失去作用。现在被唤醒后用 `poll(0)` 重新确认，确无事件则按剩余时间继续等待（回归 `test/gtest_unit/hook/poll_spurious.cpp`）。
 - **hook 符号必须导出**：以 `-fvisibility=hidden` 编译（xmake release 默认如此）时，若不导出，动态库（libpq、hiredis 等）的调用会绕过 hook 且没有提示。`hook.cpp` 用 `#pragma GCC visibility` 固定导出。
 - **风险现状（2026-12-12 修复批次后）**：已修复 `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` 源 fd（H-04）、connect 改查 `SO_ERROR` 区分 `ECONNREFUSED`（H-08）、`libgo_poll` 全无效 fd 的返回值/errno（M-14）与 `libgo_epoll_wait` timeout（M-15），并新增可 hook 的 `close_range()` 清理（M-13，裸 `syscall(SYS_close*)` 仍属文档化限制）。**仍存在**：fd 以「号码」为身份、无代际标记的 close/复用 ABA（H-07，Inconclusive）；Windows 选择器 `Interrupter::reset()` 死循环（H-11，Windows-only）。
 
