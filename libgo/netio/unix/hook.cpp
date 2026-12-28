@@ -46,11 +46,12 @@ bool setTcpConnectTimeout(int fd, int milliseconds) {
   return true;
 }
 
-#if defined(LIBGO_SYS_Linux)
 // defined below (needs the reactor/poll plumbing); forward-declared here so
-// libgo_epoll_wait can yield through it.
+// libgo_epoll_wait can yield through it. 默认参数在此声明, 所有平台都需要.
 inline int libgo_poll(struct pollfd *fds, nfds_t nfds, int timeout,
                       bool nonblocking_check, bool recheck = true);
+
+#if defined(LIBGO_SYS_Linux)
 
 // Coroutine-friendly epoll_wait.
 //
