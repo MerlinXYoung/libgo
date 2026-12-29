@@ -12,6 +12,7 @@ CI增加macOS(kqueue已支持, 但CI只测试Linux)
 需要在Linux x86_64上执行的测试(不以GitHub CI为合并前提; 开发机为arm64, 本机能跑的在合并前完成):
     改动libgo/或test/之后执行, 完成后在此记录日期、提交与结论.
     已完成: 2026-12-28 07a403f, 以下5项全部通过
+    已完成: 2026-12-29 aae2cef(代码同 07a403f), 以下5项全部通过
     准备: xmake, g++, clang, 以及 sudo apt-get install -y libboost-{,thread-,system-,date-time-,chrono-,regex-,atomic-}dev
     1. gcc
        xmake f -P . -c -m release --toolchain=gcc -y && xmake build -P . -r -g tests
