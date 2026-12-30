@@ -9,6 +9,24 @@ CI增加macOS(kqueue已支持, 但CI只测试Linux)
 补充ConnectionPool, CLS, defer的单元测试(目前只有tutorial中的示例)
 更正过时文档: 默认栈大小, ConnectionPool用法, README中已不存在的编译选项
 
+需要在Linux x86_64上执行的测试(不以GitHub CI为合并前提; 开发机为arm64, 本机能跑的在合并前完成):
+    改动libgo/或test/之后执行, 完成后在此记录日期、提交与结论.
+    已完成: 2026-12-28 07a403f, 以下5项全部通过
+    已完成: 2026-12-29 aae2cef(代码同 07a403f), 以下5项全部通过
+    准备: xmake, g++, clang, 以及 sudo apt-get install -y libboost-{,thread-,system-,date-time-,chrono-,regex-,atomic-}dev
+    1. gcc
+       xmake f -P . -c -m release --toolchain=gcc -y && xmake build -P . -r -g tests
+       tools/ci/run_tests.sh "$(dirname "$(find build -path '*/release/*' -name timer_race.t)")"
+    2. clang(会缓存线程局部变量的地址, 与gcc暴露的问题不同)
+       xmake f -P . -c -m release --toolchain=clang -y && xmake build -P . -r -g tests
+       tools/ci/run_tests.sh "$(dirname "$(find build -path '*/release/*' -name timer_race.t)")"
+    3. 断言检查
+       xmake f -P . -c -m debug -y && xmake build -P . -r -g tests
+       tools/ci/run_tests.sh "$(dirname "$(find build -path '*/debug/*' -name timer_race.t)")"
+    4. ASan: 按.github/workflows/ci.yml中asan任务的命令执行, 先删除build目录
+    5. 头文件(C++11~C++23): 按.github/workflows/ci.yml中headers任务的命令执行
+    偶发问题可加环境变量重复运行, 如 REPEAT=20 tools/ci/run_tests.sh <目录> new_task_starvation rutex_timeout poll_spurious
+
 使用限制(不计划解决):
 第三方库自身的线程局部变量: 协程挂起后可能换线程恢复, 跨越挂起点使用这类状态的库不能在协程中直接调用.
     异常状态(见context/eh_globals.h)和errno(编译时定义-D__const__=__unused__, 见xmake.lua)已处理.
