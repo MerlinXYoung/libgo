@@ -1,7 +1,6 @@
 TODO(按优先级):
 SharedMutex等待后加锁成功的CAS改为acquire: 目前是release, 在ARM等弱内存序平台上可能读到旧数据(DESIGN.md M-04, 未复现)
 fd增加代际标识: 事件目前只按fd编号查找, fd关闭后编号被复用时, 旧事件可能唤醒新fd的等待者(DESIGN.md H-07, 未复现)
-Scheduler::Stop等待全部调度线程退出: 目前只等待dispatcher线程, 其余线程已detach, 进程退出时可能访问已释放的调度器(DESIGN.md H-12, ASan可复现: 自建调度器用完不调用Stop直接退出)
 修正协程亲缘性: co_affinity选项会保存到TaskOpt, 但调度器从不读取, 目前不起作用
 支持同时等待多个Channel(类似go的select)
 降低空闲唤醒: dispatcher固定每1ms轮询, 定时器每1~20ms轮询, 可改为按事件和到期时间唤醒
@@ -50,6 +49,7 @@ co_await(定义仍在coroutine.h中, 已注释掉)
 go dispatch(xx) malloc-free(xx,yy)语法(go stack(xxx)现为go co_stack(xxx))
 
 DONE:
+进程退出时调度线程仍在运行也不会崩溃: 调度器等对象不再析构
 poll被唤醒后重新确认就绪状态, 避免旧事件造成误报可读
 协程池AsyncCoroutinePool, 可与异步框架配合, 处理其中的阻塞调用
 连接池ConnectionPool

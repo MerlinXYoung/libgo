@@ -75,8 +75,9 @@ private:
     Destructor destructor;
   };
   inline static std::vector<KeyInfo> &GetKeys() {
-    static std::vector<Anys::KeyInfo> obj;
-    return obj;
+    // 不析构: 进程退出时调度线程可能还在创建或销毁协程
+    static std::vector<Anys::KeyInfo> *obj = new std::vector<Anys::KeyInfo>;
+    return *obj;
   }
   inline static std::mutex &GetMutex() {
     static std::mutex obj;

@@ -69,6 +69,7 @@ elseif (WIN32)
     list(REMOVE_ITEM SRC_LIST ${PROJECT_SOURCE_DIR}/hook/dns.cpp)
     list(REMOVE_ITEM SRC_LIST ${PROJECT_SOURCE_DIR}/hook/dup.cpp)
     list(REMOVE_ITEM SRC_LIST ${PROJECT_SOURCE_DIR}/hook/signal.cpp)
+    list(REMOVE_ITEM SRC_LIST ${PROJECT_SOURCE_DIR}/exit_while_running.cpp)
 endif()
 
 if (APPLE)

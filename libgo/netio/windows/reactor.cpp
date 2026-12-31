@@ -6,8 +6,9 @@ namespace co {
 
 Reactor& Reactor::getInstance()
 {
-    static Reactor obj;
-    return obj;
+    // 不析构: 进程退出时调度线程可能还在使用
+    static Reactor *obj = new Reactor;
+    return *obj;
 }
 
 Reactor::Reactor()

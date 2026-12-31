@@ -19,24 +19,42 @@ inline atomic_t<unsigned long long> &GetTaskIdFactory() {
 }
 
 std::mutex &ExitListMtx() {
-    static std::mutex mtx;
-    return mtx;
+    // 不析构: onExit执行时, 比它晚构造的静态对象已经析构
+    static std::mutex *mtx = new std::mutex;
+    return *mtx;
 }
 std::vector<std::function<void()>> *ExitList() {
     static std::vector<std::function<void()>> *vec = new std::vector<std::function<void()>>;
     return vec;
 }
 
+#if defined(LIBGO_SYS_Unix)
+static pid_t &InitPid() {
+    static pid_t pid = 0;
+    return pid;
+}
+#endif
+
 static void onExit(void) {
-    auto vec = ExitList();
-    for (auto fn : *vec) {
-        fn();
+#if defined(LIBGO_SYS_Unix)
+    // fork出的子进程中没有这些线程, 等待它们结束会出错
+    if (getpid() != InitPid()) return;
+#endif
+
+    Scheduler::IsExiting() = true;
+    // 其他线程可能正在创建调度器或定时器, 因此复制一份. 原列表保留对调度器的引用, 避免被误报为泄漏
+    std::vector<std::function<void()>> list;
+    {
+        std::unique_lock<std::mutex> lock(ExitListMtx());
+        list = *ExitList();
     }
-    vec->clear();
-    //    return 0;
+    for (auto &fn : list) fn();
 }
 
 static int InitOnExit() {
+#if defined(LIBGO_SYS_Unix)
+    InitPid() = getpid();
+#endif
     atexit(&onExit);
     return 0;
 }
@@ -50,21 +68,18 @@ Scheduler *Scheduler::Create() {
     static int ignore = InitOnExit();
     (void)ignore;
 
+    // 进程退出时只停止, 不释放: 调度线程是分离的, 此时可能还在运行甚至刚刚启动. 也不能等它们
+    // 结束, 协程可能正阻塞在系统调用中. 被这些线程使用的其他静态对象同样不析构.
     Scheduler *sched = new Scheduler;
     std::unique_lock<std::mutex> lock(ExitListMtx());
     auto vec = ExitList();
-    vec->push_back([=] { delete sched; });
+    vec->push_back([=] { sched->Stop(); });
     return sched;
 }
 
 Scheduler::Scheduler() {
     LibgoInitialize();
     processers_.push_back(new Processer(this, 0));
-}
-
-Scheduler::~Scheduler() {
-    IsExiting() = true;
-    Stop();
 }
 
 void Scheduler::CreateTask(TaskF fn, TaskOpt const &opt) {
@@ -117,12 +132,15 @@ void Scheduler::Start(int minThreadNumber, int maxThreadNumber) {
     // 调度线程
     if (maxThreadNumber_ > 1) {
         DebugPrint(dbg_scheduler, "---> Create DispatcherThread");
-        std::thread t([this] {
-            DebugPrint(dbg_thread, "Start dispatcher(sched=%p) thread id: %lu", (void *)this,
-                       NativeThreadID());
-            this->DispatcherThread();
-        });
-        dispatchThread_.swap(t);
+        // 另一个线程可能正在Stop
+        std::unique_lock<std::mutex> lock(stopMtx_);
+        if (!stop_) {
+            dispatchThread_ = std::thread([this] {
+                DebugPrint(dbg_thread, "Start dispatcher(sched=%p) thread id: %lu", (void *)this,
+                           NativeThreadID());
+                this->DispatcherThread();
+            });
+        }
     } else {
         DebugPrint(dbg_scheduler, "---> No DispatcherThread");
     }
@@ -135,20 +153,25 @@ void Scheduler::goStart(int minThreadNumber, int maxThreadNumber) {
     std::thread([=] { this->Start(minThreadNumber, maxThreadNumber); }).detach();
 }
 void Scheduler::Stop() {
-    std::unique_lock<std::mutex> lock(stopMtx_);
+    std::thread dispatcher;
+    {
+        std::unique_lock<std::mutex> lock(stopMtx_);
 
-    if (stop_) return;
+        if (stop_) return;
 
-    stop_ = true;
-    size_t n = processers_.size();
-    for (size_t i = 0; i < n; ++i) {
-        auto p = processers_[i];
-        if (p) p->NotifyCondition();
+        stop_ = true;
+        size_t n = processers_.size();
+        for (size_t i = 0; i < n; ++i) {
+            auto p = processers_[i];
+            if (p) p->NotifyCondition();
+        }
+        dispatcher.swap(dispatchThread_);
     }
 
     if (timer_) timer_->stop();
 
-    if (dispatchThread_.joinable()) dispatchThread_.join();
+    // 不能持锁等待: dispatcher创建线程时也要获取该锁
+    if (dispatcher.joinable()) dispatcher.join();
 }
 void Scheduler::UseAloneTimerThread() {
     if (!timer_) {
@@ -170,7 +193,10 @@ Scheduler::TimerType &Scheduler::StaticGetTimer() {
     return timer;
 }
 
-void Scheduler::NewProcessThread() {
+bool Scheduler::NewProcessThread() {
+    std::unique_lock<std::mutex> lock(stopMtx_);
+    if (stop_) return false;
+
     auto p = new Processer(this, processers_.size());
     DebugPrint(dbg_scheduler, "---> Create Processer(%d)", p->id_);
     std::thread t([this, p] {
@@ -180,6 +206,7 @@ void Scheduler::NewProcessThread() {
     });
     t.detach();
     processers_.push_back(p);
+    return true;
 }
 
 void Scheduler::DispatchBlocks(Scheduler::BlockMap &blockings, Scheduler::ActiveMap &actives) {
@@ -325,7 +352,7 @@ void Scheduler::DispatcherThread() {
 
         if (actives.empty() && (int)pcount < maxThreadNumber_) {
             // 全部阻塞, 并且还有协程待执行, 起新线程
-            NewProcessThread();
+            if (!NewProcessThread()) break;
             actives.insert(ActiveMap::value_type{0, pcount});
             ++pcount;
         }

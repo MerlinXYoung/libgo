@@ -12,28 +12,32 @@
 
 namespace co {
 
-std::vector<Reactor*> Reactor::sReactors_;
+std::vector<Reactor*>& Reactor::Reactors() {
+    // 不析构: 进程退出时调度线程可能还在等待fd
+    static std::vector<Reactor*>* obj = new std::vector<Reactor*>;
+    return *obj;
+}
 
 Reactor& Reactor::Select(int fd) {
     static int ignore = InitializeReactorCount(1);
     (void)ignore;
-    return *sReactors_[fd % sReactors_.size()];
+    return *Reactors()[fd % Reactors().size()];
 }
 
 int Reactor::InitializeReactorCount(uint8_t n) {
-    if (!sReactors_.empty()) return 0;
-    sReactors_.reserve(n);
+    if (!Reactors().empty()) return 0;
+    Reactors().reserve(n);
     for (uint8_t i = 0; i < n; i++) {
 #if defined(LIBGO_SYS_Linux)
-        sReactors_.push_back(new EpollReactor);
+        Reactors().push_back(new EpollReactor);
 #elif defined(LIBGO_SYS_FreeBSD)
-        sReactors_.push_back(new KqueueReactor);
+        Reactors().push_back(new KqueueReactor);
 #endif
     }
     return 0;
 }
 
-int Reactor::GetReactorThreadCount() { return sReactors_.size(); }
+int Reactor::GetReactorThreadCount() { return Reactors().size(); }
 
 Reactor::Reactor() {}
 
