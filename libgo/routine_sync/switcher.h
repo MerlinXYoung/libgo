@@ -130,14 +130,15 @@ private:
     return lv;
   }
 
+  // 以下两个对象不析构: 进程退出时仍在运行的线程还会使用
   static ClsRefFunction &clsRefFunction() {
-    static ClsRefFunction fn;
-    return fn;
+    static ClsRefFunction *fn = new ClsRefFunction;
+    return *fn;
   }
 
   static IsInPThreadFunction &isInPThreadFunction() {
-    static IsInPThreadFunction fn;
-    return fn;
+    static IsInPThreadFunction *fn = new IsInPThreadFunction;
+    return *fn;
   }
 
   template <typename S1, typename S2, typename... Switchers>

@@ -683,7 +683,7 @@ flowchart LR
 | **H-09** | `libgo/routine_sync/mutex.h:90-108` | `lock_contended()` 超时返回（`:103-105`）确不恢复 word；但 owner `unlock()` 用 `whole.exchange(0)`（`mutex.h:50`）清除 CONTENDED 残留 | ~~单次超时使 mutex 永久处于「已锁无主」状态，后续所有 lock 永久死锁~~ **实测不成立**：超时等待者退出 + owner unlock 后 is_lock=0、try_lock()=1 | **未复现 / Refuted**（`h09_mutex_timeout` + `h09_h10_stress`：2 次直跑 + 30 轮压力 + 协程上下文均 0 失败） |
 | **H-10** | `libgo/routine_sync/shared_mutex.h:217-288` | 写者超时返回（`:275-281`）确遗留 `write_wait=1`；但 `notify()` 在无等待写者分支清 `write_wait=0` 并置 `locked=0`（`shared_mutex.h:421-425`） | ~~所有读者饥饿直到无关写者到来~~ **实测不成立**：writer 超时 + owner unlock 后 is_idle=1、读者 try_lock_shared()=1 | **未复现 / Refuted**（`h10_shared_mutex_writer_timeout` + `h09_h10_stress`：30 轮压力 0 失败） |
 | **H-11** | `libgo/netio/windows/reactor.cpp:208-212` | `Interrupter::reset()` 用 `while (recv(...) < sizeof(buf))`（4096），但每次 interrupter 只发 1 字节 → 非阻塞 recv 返回 1/-1 均满足条件 → 无限忙等 | Windows 版任何 Watch 都会让选择器线程死循环，饿死全部 socket 监听 | Not-applicable-on-Linux（Windows-only 源码路径，本机未测） |
-| **H-12** | `scheduler.cpp:100-154,175-185`, `scheduler.h:65-68` | `NewProcessThread`/`goStart`/clock 线程全部 detach；`Stop()` 只 join dispatcher，不 join processer；`~Scheduler` 由 atexit 调用 | 退出时进程可能仍在运行持有 `this` 的 detached 线程 → UAF；协程阻塞在 syscall 无法唤醒则进程挂起 | **部分确认**（`h12_scheduler_lifecycle` TSan 16 警告：stop_、processers_ deque、FastSteadyClock 竞争已确认；ASan 析构 UAF 未复现/Inconclusive） |
+| **H-12** | `scheduler.cpp:100-154,175-185`, `scheduler.h:65-68` | `NewProcessThread`/`goStart`/clock 线程全部 detach；`Stop()` 只 join dispatcher，不 join processer；`~Scheduler` 由 atexit 调用 | 退出时进程可能仍在运行持有 `this` 的 detached 线程 → UAF；协程阻塞在 syscall 无法唤醒则进程挂起 | **部分确认**（`h12_scheduler_lifecycle` TSan 16 警告：stop_、processers_ deque、FastSteadyClock 竞争已确认；ASan 析构 UAF 未复现/Inconclusive）；**已修复**：曾在 release 构建中复现段错误与 `std::terminate`，先调用 `Stop()` 再退出同样会发生。现在退出时只停止、不析构调度器，被调度线程使用的其他静态对象（`Anys` 键表、切换器回调、`Reactor` 列表等）也不析构；`Stop` 与线程创建用 `stopMtx_` 互斥。不等待线程结束：`Stop` 可能在协程中调用，协程也可能正阻塞（回归 `test/gtest_unit/exit_while_running.cpp`） |
 
 ### 7.2 中风险（Medium）
 
@@ -744,9 +744,9 @@ flowchart LR
     P0 --> E["connect errno: 查 SO_ERROR<br/>✅ 已修复"]
     P0 --> F["异常语义: eptr_ 重抛<br/>✅ 已修复"]
     P0 --> G["config 格式化双遍 vsnprintf<br/>✅ 已修复"]
-    P0 --> H["Scheduler::Stop join 线程<br/>未实施（H-12 范围外）"]
+    P0 --> H["退出时调度线程仍在运行<br/>✅ 已修复（不析构调度器）"]
     A & D & E & F & G --> V["回归: 16/16 契约用例 + ASan/TSan"]
-    B & C & H --> W["仍开放项（见 §7）"]
+    B & C --> W["仍开放项（见 §7）"]
 ```
 
 1. **定时器取消 ✅ 已完成**：`cancel()` 改为 `canceled_.store(true)`；回归用例 `REVIEW/verify/h01.cpp`（已排定回调不执行、`set()` 可复用）。

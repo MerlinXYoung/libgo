@@ -39,10 +39,10 @@ TEST(signaltest, signaltest)
     EXPECT_EQ(triggered, SIGHUP);
 #else
     EXPECT_EQ(triggered, 0);
-    pid_t pid = getpid();
     signal(SIGHUP, &sig_handler);
     EXPECT_EQ(triggered, 0);
-    int res = kill(pid, SIGHUP);
+    // 不能用kill: 发给进程的信号可能由其他线程处理, 返回时处理函数不一定已执行
+    int res = raise(SIGHUP);
     EXPECT_EQ(res, 0);
     EXPECT_EQ(triggered, SIGHUP);
 #endif

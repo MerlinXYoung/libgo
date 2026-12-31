@@ -82,7 +82,8 @@ class Scheduler {
     using ActiveMap = std::multimap<std::size_t, idx_t>;
     using BlockMap = std::map<idx_t, std::size_t>;
     Scheduler();
-    ~Scheduler();
+    // 从不析构, 原因见Create
+    ~Scheduler() = delete;
 
     Scheduler(Scheduler const &) = delete;
     Scheduler(Scheduler &&) = delete;
@@ -99,7 +100,8 @@ class Scheduler {
     // 2.侦测到阻塞的P(单个协程运行时间超过阀值), 将P中的其他协程steal给其他P
     void DispatcherThread();
 
-    void NewProcessThread();
+    // @return: 已停止时不再创建, 返回false
+    bool NewProcessThread();
 
     void DispatchBlocks(BlockMap &blockings, ActiveMap &actives);
 
@@ -123,6 +125,7 @@ class Scheduler {
 
     std::thread dispatchThread_;
 
+    // 保护stop_的设置, 以及Start、DispatcherThread中线程的创建
     std::mutex stopMtx_;
 
     std::atomic<bool> stop_{false};
@@ -134,7 +137,8 @@ class Scheduler {
 
 namespace co {
 ALWAYS_INLINE Scheduler &Scheduler::getInstance() {
-    static Scheduler obj;
+    // 不析构, 原因见Create
+    static Scheduler &obj = *Create();
     return obj;
 }
 

@@ -38,13 +38,14 @@ public:
     }
 
     static DbgMap &GetDbgMap() {
-      static DbgMap obj;
-      return obj;
+      // 不析构: 进程退出时调度线程可能还在创建或销毁协程
+      static DbgMap *obj = new DbgMap;
+      return *obj;
     }
 
     static std::mutex &GetLock() {
-      static std::mutex obj;
-      return obj;
+      static std::mutex *obj = new std::mutex;
+      return *obj;
     }
 
   public:

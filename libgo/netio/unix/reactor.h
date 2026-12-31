@@ -32,7 +32,7 @@ protected:
     void InitLoopThread();
 
 private:
-    static std::vector<Reactor*> sReactors_;
+    static std::vector<Reactor*>& Reactors();
     static std::atomic<uint8_t> sReactorCount_;
 };
 
