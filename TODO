@@ -13,6 +13,7 @@ CI增加macOS(kqueue已支持, 但CI只测试Linux)
     改动libgo/或test/之后执行, 完成后在此记录日期、提交与结论.
     已完成: 2026-12-28 07a403f, 以下5项全部通过
     已完成: 2026-12-29 aae2cef(代码同 07a403f), 以下5项全部通过
+        结果: gcc/clang/debug 各32项全部通过(3项按脚本既有原因跳过)、ASan 8/8、头文件 g++/clang++ × C++11~C++23 共10/10
     准备: xmake, g++, clang, 以及 sudo apt-get install -y libboost-{,thread-,system-,date-time-,chrono-,regex-,atomic-}dev
     1. gcc
        xmake f -P . -c -m release --toolchain=gcc -y && xmake build -P . -r -g tests
